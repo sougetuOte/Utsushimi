@@ -237,6 +237,50 @@
 3. `pythonw.exe` の一覧で、1つ目の本体のほかに本アプリが無い（2つ目も `detach` してから `instance exists` で終わる）。
 4. 置き場の違うものを同時に起動すると、どちらも起動する（`instance exists` が出ない）。
 
+T9 からは、起動のたびに写しができる。確かめの置き場 `<置き場>` の写しは、`[backup] dir` が空なら隣の `<置き場>-backup/` にできる。
+写しの DB は `sqlite3` で `file:<パス>?mode=ro` の URI で開く（読み取り専用。開いても `-wal`・`-shm` ができない）。
+
+### S-32 起動で写す（T9。N-1・禁則「記憶を失わない」）
+
+1. 発言が6件以上・日記が1件以上・封が1件以上ある置き場で、本アプリを終えた状態の `utterances`・`diaries`・`persona_seal`・`lifecycle` の行数と、`persona/` の3ファイルの SHA-256 を控える。
+2. 起動する。ログに `backup done trigger=startup name=<n> ms=… utterances=… diaries=… lifecycle=…` があり、同じ `pid=` の `start console=` より前にあることを見る。
+3. `<置き場>-backup/<n>/` に `utsushimi.db`・`persona/core.md`・`persona/style.md`・`persona/origin.md`・`config.toml`・`backup.json` があり、`utsushimi.db-wal`・`-shm` が無いことを見る。
+4. 写しの DB を読み取り専用で開き、`PRAGMA integrity_check` が `ok`、`PRAGMA journal_mode` が `delete`、4つの表の行数が1で控えた数と同じ。開いた後も `-wal`・`-shm` ができていない。
+5. 写しの `persona/` の3ファイルの SHA-256 が、1で控えた値と同じ。`backup.json` のキーが `at`・`trigger`・`utterances`・`diaries`・`persona`・`version` だけで、本文が無い。
+6. 強制終了の後：1往復話して `reply id=<k>` が出たらすぐ `taskkill /F` で落とし、起動し直す。その起動の写しの `utterances` に、番号 `<k>` とその前の `send id=` の行がある。
+
+### S-33 写しから戻す（T9。L-2・B-8）
+
+1. 写しを1つ取った後に1往復話して（番号を控える）、本アプリを終了する。
+2. README「写しから戻す」の手順どおりに、置き場の名前を変えて退け（`R` → `R-old`）、写しのフォルダを置き場の名前 `R` で写して起動する。
+3. エラーが無く、`persona ok` があり、`persona changed`・`persona unsealed` が無く（固め直しの小窓が出ない）、`loaded=` が写しの DB の `kind` が dialogue の発言の数と同じ。欄に写しの時点までの会話が並ぶ。
+4. `R-old` の DB に、1で控えた発言がある。戻した後の起動で `R-backup/` の写しが1つ増え、戻した写しも残っている。
+
+### S-34 日付またぎで写す（T9。保護指定2）
+
+1. 置き場の `day_start` を数分先にして起動し、区切りの前に1往復以上話す（番号を控える）。
+2. 区切りを過ぎるまで待つ → `day change to=` の後に `plan active name=backup`・`backup done trigger=daychange name=<m>` が出る。日記の行動予定も活性なら、`plan active name=diary` はその後。
+3. 写し `<m>` の DB の `utterances` に、1で控えた発言がある。
+
+### S-35 取らない場合（T9）
+
+1. `persona/` も DB も無い置き場で起動する → ログに `backup skipped reason=no_db`、写しの置き場に写しが無い。
+2. 固めた後の置き場で `core.md` から `## C1 名前` の見出しと中身を消して起動する → `backup skipped reason=persona_broken`、写しが増えない（前後の一覧）。小窓を閉じて戻す。
+3. 起動している置き場をもう一度起動する（S-31）→ 2つ目の `pid=` は `instance exists` だけで、`backup` の行が無く、写しが増えない。
+
+### S-36 残す数（T9）
+
+1. 写しのある置き場の `config.toml` に `[backup] keep = 3` と書く。できている写しを複製して、古い日時の名前（例：今日の別の時刻・昨日・一昨日・3日前・10日前を各1〜2個）を付ける。
+   写しの置き場に `keep.txt` と、名前が日時の形でないフォルダ（例：`memo/`）も置く。一覧を控える。
+2. 起動する → 写しが1つでき、残ったのが「新しい方から3個」と「今日を含めて直近3日の各日の最初の1個」だけ。`backup pruned name=` の行数が、消えたフォルダの数と同じ。`keep.txt` と `memo/` が残る。
+3. `keep = 0` にして起動する → `backup keep invalid value=0`（WARNING）と `backup done` があり、その `name=` のフォルダが残る。終わったら設定を戻す。
+
+### S-37 取れなかったら知らせる（T9）
+
+1. `kind` が dialogue の発言が10件以上ある置き場で、`[backup] dir` を存在しないドライブ（例：`'Q:\nowhere'`）にして起動する。
+2. ログに `backup failed trigger=startup reason=…`（WARNING）があり、会話の窓の欄の末尾、前からあった発言の後ろに【お知らせ】の1行が、発言とは別の色で出る。
+3. 1往復話せる（`send id=`・`reply id=`）。DB の `utterances` に、知らせの文を本文に持つ行が無い。終わったら設定を戻す。
+
 ## 画面の目視チェックリスト（L-5・B-11）
 
 画面に関わる変更をしたタスクでは、実起動して次を目で見る。
@@ -246,6 +290,7 @@
 - [ ] 入力欄に打てて、「送信」と「×」が押せる
 - [ ] やり取りの欄が縦にスクロールでき、入力行は常に見えている
 - [ ] 窓がタスクバーに出ていない。トレイにアイコンがある
+- [ ] 写しの失敗の知らせ（T9）：【お知らせ】の1行が欄の末尾に、発言と違う色で欠けずに読め、その後に打った発言と返事は元の色で並ぶ
 
 人格の小窓（T2）：
 

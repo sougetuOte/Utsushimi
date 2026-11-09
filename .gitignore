@@ -10,6 +10,9 @@ data/
 *.db-wal
 *.db-shm
 
+# 相棒と記憶の写し（T9。data/ の外の、置き場の隣にできる。git に載せない）
+*-backup/
+
 # Python
 __pycache__/
 *.py[cod]

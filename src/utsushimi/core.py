@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 from PySide6.QtCore import QObject, Signal
 
-from . import DATA, DATA_SOURCE, REPO, creation, llm, persona
+from . import DATA, DATA_SOURCE, REPO, backup, creation, llm, persona
 from .memory import Memory
 
 log = logging.getLogger("utsushimi")
@@ -68,6 +68,7 @@ class CoreSignals(QObject):
     trial_text = Signal(str)
     trial_done = Signal()
     trial_failed = Signal(str)
+    notice = Signal(str)             # 本アプリからの知らせ（写しを取れなかった）。欄の末尾に、発言とは別の体裁で出す
     hide_all = Signal()
     finished = Signal()
 
@@ -105,6 +106,8 @@ class Core:
         self.loop_task = None  # メインループ（design.md §4.7）
         self.plan_task = None  # 行動予定「日付をまたいだら日記」の仕事
         self.plan_paused_until = 0.0
+        self.backup_due = False  # 行動予定「日付をまたいだら写しを取る」の活性
+        self.notice = None       # 起動の写しの失敗の知らせ。会話の窓に履歴を並べた後で出す
 
     # ── 画面のスレッドから呼ぶ口（値だけを渡す） ──
 
@@ -150,6 +153,7 @@ class Core:
     async def _main(self):
         self.stopped = asyncio.Event()
         self.config = load_config()
+        self._startup_backup()  # 核が DB を開く前に写す
         self.memory = Memory(DATA / "utsushimi.db")
         self.started = datetime.now()
         h, m = self.config["memory"]["day_start"].split(":")
@@ -207,9 +211,39 @@ class Core:
         self.persona = p
         return "ok"
 
+    # ── 写し（T9） ──
+
+    def _startup_backup(self):
+        """起動の写し。DB があり、人格のファイルが検査を通る起動だけで取る。"""
+        p = persona.Persona(PERSONA_DIR)
+        if not (DATA / "utsushimi.db").exists():
+            reason = "no_db"
+        elif p.absent:
+            reason = "no_persona"
+        elif p.problems:
+            reason = "persona_broken"
+        else:
+            self._backup("startup")
+            return
+        log.info("backup skipped reason=%s", reason)
+
+    def _backup(self, trigger: str):
+        """核のスレッドで写しを取る。その間、核はほかの仕事をしない。取れなかったら会話の窓に知らせる。"""
+        reason = backup.take(self.config, trigger)
+        if reason is None:
+            return
+        text = f"相棒と記憶の写しを取れませんでした（{reason}）。会話はこのまま続けられます。写しの置き場：{backup.place(self.config)}"
+        if trigger == "startup":
+            self.notice = text  # 会話の窓に履歴を並べた後で出す
+        else:
+            self.signals.notice.emit(text)
+
     def _open_chat(self, via: str):
         """会話の窓を出し、キャラから最初のひと言をかける（起動したときと、キャラ作りで確定したとき）。"""
         self.signals.loaded.emit(self.persona.name, self.memory.utterances())
+        if self.notice:
+            self.signals.notice.emit(self.notice)
+            self.notice = None
         self.signals.ready.emit(via)
         log.info("warm n=%d", len(self.memory.diaries(self._today().isoformat(), WARM_DAYS)))
         self.task = self.loop.create_task(self._greet())
@@ -464,12 +498,18 @@ class Core:
             if today != day:
                 day = today
                 log.info("day change to=%s", day)
+                self.backup_due = True
             if time.monotonic() < self.plan_paused_until:
                 paused = True
                 continue
             if paused:
                 paused = False
                 log.info("plan resume")
+            # 行動予定「日付をまたいだら写しを取る」。日記より先に取る。短く LLM を呼ばないので、走り始めたら取り消さない
+            if self.backup_due:
+                self.backup_due = False
+                log.info("plan active name=backup")
+                self._backup("daychange")
             if self.plan_task and not self.plan_task.done():
                 continue
             # 行動予定「日付をまたいだら日記」：今日より前で、発言があって日記の無い日

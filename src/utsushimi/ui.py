@@ -1,8 +1,9 @@
 """画面：会話の窓・キャラ作りの画面・トレイ（design.md §3）。画面のスレッドだけで動き、核とは値だけをやり取りする。"""
+import html
 import logging
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap, QTextCursor
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
                                QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget)
@@ -77,6 +78,7 @@ class ChatWindow(QWidget):
         s.reply_text.connect(self.on_reply_text)
         s.reply_done.connect(self.on_reply_done)
         s.reply_failed.connect(self.on_reply_failed)
+        s.notice.connect(self.append_notice)
 
     # ── 窓の出し入れ ──
 
@@ -108,6 +110,12 @@ class ChatWindow(QWidget):
 
     def append_line(self, speaker, body):
         self.transcript.append(f"{self.names[speaker]}：{body}")
+
+    def append_notice(self, text):
+        """本アプリからの知らせ。キャラの発言と見分けられるよう、名前を付けずに色を変えて1行で出す。"""
+        self.transcript.append(f'<span style="color:#e0af68;">【お知らせ】{html.escape(text)}</span>')
+        # 次に足す行が知らせの色を継がないように、文字の体裁を戻す
+        self.transcript.setCurrentCharFormat(QTextCharFormat())
 
     def on_loaded(self, name, rows):
         self.names["companion"] = name
