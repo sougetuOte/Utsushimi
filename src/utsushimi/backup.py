@@ -28,7 +28,8 @@ COUNTED = ("utterances", "diaries", "lifecycle")
 def place(config: dict) -> Path:
     """写しの置き場。`[backup] dir` が空なら、置き場の隣の `<置き場の名前>-backup`。"""
     d = config["backup"]["dir"]
-    return Path(d) if d else DATA.parent / f"{DATA.name}-backup"
+    # 相対パスは本アプリの作業フォルダから数える。読み取り専用で開く URI は絶対パスでしか作れない
+    return (Path(d) if d else DATA.parent / f"{DATA.name}-backup").absolute()
 
 
 def take(config: dict, trigger: str) -> str | None:
