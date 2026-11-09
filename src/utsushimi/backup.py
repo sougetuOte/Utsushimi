@@ -93,7 +93,9 @@ def _copy_db(src: Path, dst: Path) -> dict[str, int]:
             target.execute("PRAGMA journal_mode=DELETE").fetchone()
         finally:
             target.close()
-        return {t: source.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in COUNTED}
+        # 前の版で作った DB には、まだ無い表がある（T3 の DB に diaries は無い）。核が開くときに足すので、ここでは0件と数える
+        tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        return {t: source.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] if t in tables else 0 for t in COUNTED}
     finally:
         source.close()
 
