@@ -2,7 +2,7 @@
 import html
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
@@ -526,7 +526,9 @@ def make_tray(win, core):
     menu.addAction(QAction("表示", menu, triggered=lambda: win.show_window("tray")))
     menu.addAction(QAction("隠す", menu, triggered=lambda: win.hide_window("tray")))
     menu.addSeparator()
-    menu.addAction(QAction("キャラを作り直す…", menu, triggered=lambda: ask_recreate(core, win.names["companion"])))
+    # 問いはメニューが閉じてから出す（支援技術から項目を押したときも、押した側の呼び出しの中で小窓を待たない）
+    menu.addAction(QAction("キャラを作り直す…", menu,
+                           triggered=lambda: QTimer.singleShot(0, lambda: ask_recreate(core, win.names["companion"]))))
     menu.addAction(QAction("キャラを戻す…", menu, triggered=core.list_entries))
     menu.addSeparator()
     menu.addAction(QAction("終了", menu, triggered=lambda: core.shutdown("tray")))
