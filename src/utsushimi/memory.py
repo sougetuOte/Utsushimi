@@ -143,5 +143,15 @@ class Memory:
                         (_now(), hashes["core.md"], hashes["style.md"]))
         self.db.commit()
 
+    def counts(self) -> dict[str, int]:
+        """発言（お試しを含む）と日記の行数（しまう・戻すのログと棚の札に書く）。"""
+        return {t: self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("utterances", "diaries")}
+
     def close(self):
+        self.db.close()
+
+    def close_for_move(self):
+        """棚へ移す前に閉じる。WAL を本体へ戻して journal_mode を DELETE にし、`-wal`・`-shm` を残さない（行は変わらない）。"""
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        self.db.execute("PRAGMA journal_mode=DELETE").fetchone()
         self.db.close()

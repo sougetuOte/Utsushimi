@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 from PySide6.QtCore import QObject, Signal
 
-from . import DATA, DATA_SOURCE, REPO, backup, creation, llm, persona
+from . import DATA, DATA_SOURCE, REPO, backup, creation, llm, persona, shelf
 from .memory import Memory
 
 log = logging.getLogger("utsushimi")
@@ -68,7 +68,8 @@ class CoreSignals(QObject):
     trial_text = Signal(str)
     trial_done = Signal()
     trial_failed = Signal(str)
-    notice = Signal(str)             # 本アプリからの知らせ（写しを取れなかった）。欄の末尾に、発言とは別の体裁で出す
+    notice = Signal(str)             # 本アプリからの知らせ（写しを取れなかった・入れ替えをやめた）。欄の末尾に、発言とは別の体裁で出す
+    entries = Signal(list)           # 戻す一覧の中身（棚のキャラと写し。shelf.entries）
     hide_all = Signal()
     finished = Signal()
 
@@ -108,6 +109,7 @@ class Core:
         self.plan_paused_until = 0.0
         self.backup_due = False  # 行動予定「日付をまたいだら写しを取る」の活性
         self.notice = None       # 起動の写しの失敗の知らせ。会話の窓に履歴を並べた後で出す
+        self.swapping = False    # しまう・戻すの途中（入力とキャラ作りの操作を受けない）
 
     # ── 画面のスレッドから呼ぶ口（値だけを渡す） ──
 
@@ -141,6 +143,16 @@ class Core:
 
     def confirm(self):
         self.loop.call_soon_threadsafe(self._begin, self._confirm)
+
+    # しまう・戻す（T10）
+    def recreate(self):
+        self.loop.call_soon_threadsafe(self._start_swap, "recreate", None, None)
+
+    def restore(self, source: str, folder: str):
+        self.loop.call_soon_threadsafe(self._start_swap, "restore", source, folder)
+
+    def list_entries(self):
+        self.loop.call_soon_threadsafe(self._list_entries)
 
     # ── ここから下は核のスレッド ──
 
@@ -363,7 +375,7 @@ class Core:
             self.signals.reply_done.emit()
 
     def _on_input(self, text: str):
-        if self.shutdown_calls:
+        if self.shutdown_calls or self.swapping:
             return
         self.plan_paused_until = time.monotonic() + IDLE  # 入力が止むまで、行動予定は活性にならない
         if self.task and not self.task.done():
@@ -389,7 +401,7 @@ class Core:
 
     def _begin(self, job, *args):
         """キャラ作りの画面の操作から、核の仕事を1つ始める。終わりかけなら始めない。"""
-        if not self.shutdown_calls:
+        if not self.shutdown_calls and not self.swapping:
             self.task = self.loop.create_task(job(*args))
 
     async def _create(self, method: str, text: str):
@@ -485,6 +497,96 @@ class Core:
         self.draft = None
         if await self._load_persona() == "ok":
             self._open_chat("creation")
+
+    # ── しまう・戻す（T10。BH-40） ──
+
+    def _start_swap(self, kind: str, source: str | None, folder: str | None):
+        if not self.shutdown_calls and not self.swapping:
+            self.swapping = True
+            self.loop.create_task(self._swap(kind, source, folder))
+
+    def _list_entries(self):
+        self.signals.entries.emit(shelf.entries(self.config))
+
+    async def _swap(self, kind: str, source: str | None, folder: str | None):
+        """今のキャラをしまい、作り直しならキャラ作りへ、戻すなら選んだ物を置き場に置いて起動と同じ順で会話を始める。
+
+        しまう前に写しを1つ取る。どこかで失敗したら、置き場を元に戻して入れ替えをやめ、今のキャラのまま知らせる。
+        """
+        log.info("swap begin kind=%s source=%s name=%s", kind, source or "-", folder or "-")
+        try:
+            # 返事・挨拶・行動予定の仕事を取り消す。メインループも止める（DB を閉じるので）
+            tasks = [t for t in (self.task, self.plan_task, self.loop_task) if t]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.task = self.plan_task = self.loop_task = None
+            current = self.persona
+            reason = backup.take(self.config, "swap", folder if source == "backup" else None)
+            if reason:
+                return self._swap_failed("backup", reason, current)
+            t0 = time.monotonic()
+            counts = self.memory.counts()
+            self.memory.end_session("swap")
+            self.memory.close_for_move()
+            shelved = None
+            if current is None and counts["utterances"] == 0:
+                shelf.discard_empty()
+                log.info("shelve skipped reason=empty")
+            else:
+                why = "recreate" if kind == "recreate" else "swap"
+                try:
+                    shelved = shelf.put_away(why, current.name if current else "（作りかけ）", counts)
+                except OSError as e:
+                    return self._swap_failed("shelve", type(e).__name__, current)
+                log.info("shelve done name=%s reason=%s ms=%d utterances=%d diaries=%d", shelved, why,
+                         (time.monotonic() - t0) * 1000, counts["utterances"], counts["diaries"])
+            self.persona = None
+            self.draft = None
+            if kind == "recreate":
+                self._reopen()
+                self.signals.hide_all.emit()
+                self.signals.creation_show.emit()
+                return
+            t0 = time.monotonic()
+            try:
+                if source == "shelf":
+                    shelf.take_out(folder)
+                else:
+                    shelf.copy_from_backup(folder, self.config)
+            except OSError as e:
+                if shelved:  # しまったキャラを置き場へ戻す
+                    shelf.take_out(shelved)
+                return self._swap_failed("restore", type(e).__name__, current)
+            self._reopen()
+            counts = self.memory.counts()
+            log.info("restore done source=%s name=%s ms=%d utterances=%d diaries=%d", source, folder,
+                     (time.monotonic() - t0) * 1000, counts["utterances"], counts["diaries"])
+            state = await self._load_persona()
+            if state == "ok":
+                self._open_chat("restore")
+            elif state == "absent":  # 戻したのが作りかけ
+                self.signals.hide_all.emit()
+                self.signals.creation_show.emit()
+        finally:
+            self.swapping = False
+
+    def _reopen(self):
+        """置き場の DB を開き直し、起動と同じく lifecycle の始まりを記録する。"""
+        self.memory = Memory(DATA / "utsushimi.db")
+        self.memory.begin_session(os.getpid())
+        self.started = datetime.now()
+
+    def _swap_failed(self, step: str, reason: str, current):
+        """入れ替えをやめた。DB が閉じていれば開き直し、今のキャラのまま続ける。"""
+        log.warning("swap failed step=%s reason=%s", step, reason)
+        if step != "backup":
+            self._reopen()
+        self.persona = current
+        if current:
+            self.loop_task = self.loop.create_task(self._main_loop())
+        self.signals.reply_done.emit()  # 取り消した返事の待ちを解く
+        self.signals.notice.emit(f"キャラを入れ替えられませんでした（{step}：{reason}）。今のキャラのまま続けます。")
 
     # ── メインループと行動予定（design.md §4.7。保護指定2） ──
 

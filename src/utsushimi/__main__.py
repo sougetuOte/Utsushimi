@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 
 from . import DATA
 from .core import Core
-from .ui import ChatWindow, CreationWindow, ask_reseal, make_tray, notify_persona_broken
+from .ui import ChatWindow, CreationWindow, ask_reseal, choose_restore, make_tray, notify_persona_broken
 
 log = logging.getLogger("utsushimi")
 WM_QUERYENDSESSION = 0x0011
@@ -112,7 +112,7 @@ def main():
         tray.hide()
 
     def ready(via):
-        if via == "creation":  # 確定した：起動し直さずに会話の窓へ替わる
+        if via in ("creation", "restore"):  # 確定した・戻した：起動し直さずに会話の窓へ替わる
             creation.finish()
         tray.show()
         win.show_window(via)
@@ -145,6 +145,7 @@ def main():
     s.persona_broken.connect(lambda lines: notify_persona_broken(core, lines))
     s.persona_ask.connect(lambda kind: ask_reseal(core, kind))
     s.ready.connect(ready)
+    s.entries.connect(lambda entries: choose_restore(core, entries))
     s.hide_all.connect(hide_all)
     s.finished.connect(app.quit)
     core.start()
