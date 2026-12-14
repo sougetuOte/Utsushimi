@@ -1,4 +1,4 @@
-"""写し：人格のファイルと記憶（utsushimi.db）と設定を、日時の名前のフォルダへ写す（T9。N-1・禁則「記憶を失わない」）。
+"""写し：人格のファイルと記憶（utsushimi.db）と設定と棚（T10）を、日時の名前のフォルダへ写す（T9。N-1・禁則「記憶を失わない」）。
 
 核のスレッドだけが呼ぶ。元の置き場には読むだけで、書くのは写しの置き場の中だけ。
 写しの置き場で消すのは、名前が日時の形で `backup.json` を持つフォルダ（古い写し）と、作りかけのフォルダだけ。
@@ -32,8 +32,11 @@ def place(config: dict) -> Path:
     return (Path(d) if d else DATA.parent / f"{DATA.name}-backup").absolute()
 
 
-def take(config: dict, trigger: str) -> str | None:
-    """写しを1つ取り、確かめが通ったら古い写しを片づける。失敗したら理由を返す（成功なら None）。"""
+def take(config: dict, trigger: str, protect: str | None = None) -> str | None:
+    """写しを1つ取り、確かめが通ったら古い写しを片づける。失敗したら理由を返す（成功なら None）。
+
+    protect は片づけで消さない写しの名前（写しから戻すときに、戻す写しを消さない）。
+    """
     t0 = time.monotonic()
     root = place(config)
     tmp = None
@@ -54,6 +57,10 @@ def take(config: dict, trigger: str) -> str | None:
             if (DATA / "persona" / f).exists():
                 shutil.copy2(DATA / "persona" / f, tmp / "persona" / f)
         shutil.copy2(DATA / "config.toml", tmp / "config.toml")
+        shelf = 0
+        if (DATA / "shelf").is_dir():  # 棚の DB は閉じているので、ファイルとして丸ごと写す（T10）
+            shutil.copytree(DATA / "shelf", tmp / "shelf")
+            shelf = sum(1 for p in (DATA / "shelf").iterdir() if p.is_dir() and NAME.fullmatch(p.name))
         if not _verify(tmp / "utsushimi.db", counts["utterances"]):
             shutil.rmtree(tmp)  # 確かめに落ちた写しは、作りかけのまま消す
             log.warning("backup failed trigger=%s reason=verify", trigger)
@@ -63,8 +70,9 @@ def take(config: dict, trigger: str) -> str | None:
             "trigger": trigger,
             "utterances": counts["utterances"],
             "diaries": counts["diaries"],
+            # キャラ作りの途中で入れ替えるとき（T10）は人格のファイルが無いので、ある分だけ
             "persona": {f: hashlib.sha256((tmp / "persona" / f).read_bytes()).hexdigest()
-                        for f in ("core.md", "style.md")},
+                        for f in ("core.md", "style.md") if (tmp / "persona" / f).exists()},
             "version": version("utsushimi"),
         }
         (tmp / "backup.json").write_text(json.dumps(label, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -74,11 +82,11 @@ def take(config: dict, trigger: str) -> str | None:
             shutil.rmtree(tmp, ignore_errors=True)
         log.warning("backup failed trigger=%s reason=%s", trigger, type(e).__name__)
         return type(e).__name__
-    log.info("backup done trigger=%s name=%s ms=%d utterances=%d diaries=%d lifecycle=%d", trigger, name,
-             (time.monotonic() - t0) * 1000, counts["utterances"], counts["diaries"], counts["lifecycle"])
+    log.info("backup done trigger=%s name=%s ms=%d utterances=%d diaries=%d lifecycle=%d shelf=%d", trigger, name,
+             (time.monotonic() - t0) * 1000, counts["utterances"], counts["diaries"], counts["lifecycle"], shelf)
     # 古い写しを消すのは、新しい写しの確かめが通った後だけ
     try:
-        prune(root, _keep(config), name)
+        prune(root, _keep(config), name, protect)
     except OSError as e:
         log.warning("backup prune failed reason=%s", type(e).__name__)
     return None
@@ -122,11 +130,12 @@ def _keep(config: dict) -> int:
     return value
 
 
-def prune(root: Path, keep: int, fresh: str):
-    """新しい方から keep 個と、今日を含めて直近 keep 日の各日の最初の1個を残し、ほかの写しを消す。できたばかりの写しは消さない。"""
+def prune(root: Path, keep: int, fresh: str, protect: str | None = None):
+    """新しい方から keep 個と、今日を含めて直近 keep 日の各日の最初の1個を残し、ほかの写しを消す。
+    できたばかりの写しと、protect の写しは消さない。"""
     names = sorted(p.name for p in root.iterdir()
                    if p.is_dir() and NAME.fullmatch(p.name) and (p / "backup.json").is_file())
-    kept = set(names[-keep:]) | {fresh}
+    kept = set(names[-keep:]) | {fresh, protect}
     firsts = {}
     for n in names:
         firsts.setdefault(n[:8], n)

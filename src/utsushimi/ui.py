@@ -2,9 +2,9 @@
 import html
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
+from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
                                QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget)
 
@@ -118,7 +118,10 @@ class ChatWindow(QWidget):
         self.transcript.setCurrentCharFormat(QTextCharFormat())
 
     def on_loaded(self, name, rows):
+        """キャラの発言を並べる。戻したとき（T10）は、前のキャラの発言を消してから並べる。"""
         self.names["companion"] = name
+        self.transcript.clear()
+        self.on_reply_done()  # 入れ替えで取り消した返事の待ちを解く
         for speaker, body in rows:
             self.append_line(speaker, body)
 
@@ -179,6 +182,7 @@ class CreationWindow(QWidget):
         s.trial_text.connect(self.on_trial_text)
         s.trial_done.connect(lambda: self.set_trial_busy(False))
         s.trial_failed.connect(self.on_trial_failed)
+        s.notice.connect(lambda text: self.isVisible() and self.show_error(text))  # 戻すのをやめた（T10）
 
     # ── 場面 ──
 
@@ -200,6 +204,10 @@ class CreationWindow(QWidget):
         self.error.hide()
         col.addWidget(self.error)
         row = QHBoxLayout()
+        restore = QPushButton("しまったキャラから戻す…")
+        restore.setToolTip("新しいキャラを作らずに、しまったキャラか写しに戻ります")
+        restore.clicked.connect(self.core.list_entries)
+        row.addWidget(restore)
         row.addStretch(1)
         make = QPushButton("作る")
         make.clicked.connect(self.make)
@@ -272,6 +280,9 @@ class CreationWindow(QWidget):
     # ── 窓の出し入れ ──
 
     def show_window(self):
+        self.done = False  # 作り直しで2回目に出たときも、閉じたら終わる
+        self.text.clear()
+        self.error.hide()
         self.pages.setCurrentIndex(0)
         self.show()
         self.raise_()
@@ -280,7 +291,7 @@ class CreationWindow(QWidget):
         log.info("creation show")
 
     def finish(self):
-        """確定した。閉じても終わらないようにしてから隠す。"""
+        """確定した（または戻した）。閉じても終わらないようにしてから隠す。"""
         self.done = True
         self.hide()
 
@@ -410,6 +421,95 @@ def ask_reseal(core, kind):
     core.answer_seal(box.clickedButton() is reseal)
 
 
+def ask_recreate(core, name):
+    """作り直す（BH-40）：2回確かめる。既定のボタンは「やめる」で、やめたら何も変えない。"""
+    steps = ((f"今のキャラ「{name}」をしまって、新しいキャラを作りますか。", f"「{name}」は消えずにしまわれ、後で戻せます。",
+              "しまって作り直す"),
+             ("本当に作り直しますか。", "進めると、キャラ作りの画面に替わります。", "作り直す"))
+    for step, (text, info, label) in enumerate(steps, 1):
+        box = QMessageBox(QMessageBox.Question, "Utsushimi", text)
+        box.setInformativeText(info)
+        go = box.addButton(label, QMessageBox.AcceptRole)
+        cancel = box.addButton("やめる", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        answer = "go" if box.clickedButton() is go else "cancel"
+        log.info("recreate ask step=%d answer=%s", step, answer)
+        if answer == "cancel":
+            return
+    core.recreate()
+
+
+class RestoreDialog(QDialog):
+    """戻す一覧（BH-40）：棚のキャラと写しを2つに分けて新しい順に並べる。選んで1回確かめたら、選んだ物を chosen に入れて閉じる。"""
+
+    def __init__(self, entries):
+        super().__init__()
+        self.chosen = None
+        self.setWindowTitle("Utsushimi：キャラを戻す")
+        self.resize(560, 460)
+        col = QVBoxLayout(self)
+        col.addWidget(QLabel("戻すキャラを選んでください。今のキャラは消えずに棚にしまわれ、後で戻せます。", wordWrap=True))
+        holder = QWidget()
+        rows = QVBoxLayout(holder)
+        for source, title in (("shelf", "しまったキャラ"), ("backup", "写し（自動で取ったもの）")):
+            head = QLabel(title)
+            head.setStyleSheet("font-weight:bold;")
+            rows.addWidget(head)
+            found = [e for e in entries if e["source"] == source]
+            if not found:
+                rows.addWidget(QLabel("（ありません）"))
+            for e in found:
+                rows.addLayout(self._row(e))
+        rows.addStretch(1)
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setWidget(holder)
+        col.addWidget(scroll, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("やめる")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        col.addLayout(row)
+
+    def _row(self, e):
+        row = QHBoxLayout()
+        when = "しまった日時" if e["source"] == "shelf" else "取った日時"
+        if e["ok"]:
+            text = f"{e['name']}　{when} {e['at']}　発言 {e['utterances']}　日記 {e['diaries']}"
+        else:
+            text = f"読めない　{when} {e['at']}"
+        row.addWidget(QLabel(text, wordWrap=True), 1)
+        button = QPushButton("戻す")
+        button.setAccessibleName(f"戻す {e['source']} {e['folder']}")
+        button.setEnabled(e["ok"])
+        button.clicked.connect(lambda _=False, e=e: self.pick(e))
+        row.addWidget(button)
+        return row
+
+    def pick(self, e):
+        when = "しまった" if e["source"] == "shelf" else "写しを取った"
+        box = QMessageBox(QMessageBox.Question, "Utsushimi", f"「{e['name']}」（{e['at']} に{when}もの）に戻しますか。")
+        box.setInformativeText("今のキャラは消えずに棚にしまわれ、後で戻せます。")
+        go = box.addButton("戻す", QMessageBox.AcceptRole)
+        cancel = box.addButton("やめる", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is go:
+            self.chosen = e
+            self.accept()
+
+
+def choose_restore(core, entries):
+    """一覧の小窓を出し、選ばれたら核に戻すよう頼む。"""
+    dialog = RestoreDialog(entries)
+    dialog.exec()
+    if dialog.chosen:
+        core.restore(dialog.chosen["source"], dialog.chosen["folder"])
+
+
 def make_tray(win, core):
     pm = QPixmap(32, 32)
     pm.fill(Qt.transparent)
@@ -425,6 +525,11 @@ def make_tray(win, core):
     menu = QMenu()
     menu.addAction(QAction("表示", menu, triggered=lambda: win.show_window("tray")))
     menu.addAction(QAction("隠す", menu, triggered=lambda: win.hide_window("tray")))
+    menu.addSeparator()
+    # 問いはメニューが閉じてから出す（支援技術から項目を押したときも、押した側の呼び出しの中で小窓を待たない）
+    menu.addAction(QAction("キャラを作り直す…", menu,
+                           triggered=lambda: QTimer.singleShot(0, lambda: ask_recreate(core, win.names["companion"]))))
+    menu.addAction(QAction("キャラを戻す…", menu, triggered=core.list_entries))
     menu.addSeparator()
     menu.addAction(QAction("終了", menu, triggered=lambda: core.shutdown("tray")))
     tray.setContextMenu(menu)

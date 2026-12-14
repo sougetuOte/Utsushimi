@@ -281,6 +281,55 @@ T9 からは、起動のたびに写しができる。確かめの置き場 `<�
 2. ログに `backup failed trigger=startup reason=…`（WARNING）があり、会話の窓の欄の末尾、前からあった発言の後ろに【お知らせ】の1行が、発言とは別の色で出る。
 3. 1往復話せる（`send id=`・`reply id=`）。DB の `utterances` に、知らせの文を本文に持つ行が無い。終わったら設定を戻す。
 
+T10 からは、置き場の中の `shelf/` が棚になる。しまったキャラ1体が、しまった日時の名前のフォルダ1つ（`utsushimi.db`・`persona/`・札 `shelf.json`）。
+トレイのメニューに「キャラを作り直す…」「キャラを戻す…」がある。入れ替えの確かめでは、入れ替えの前後に、置き場・棚・写しの置き場のフォルダの一覧を控える。
+
+### S-38 作り直す（T10。BH-40）
+
+1. 人格と会話（発言・日記・封がそれぞれ1件以上）のある置き場 `R` で起動し、トレイの「キャラを作り直す…」を選ぶ → 1つ目の問い（「今のキャラ「〈名前〉」をしまって、新しいキャラを作りますか。」）が出る。既定のボタンが「やめる」であることを見て、「やめる」を押す（`recreate ask step=1 answer=cancel`）。
+2. もう一度選び、1つ目で「しまって作り直す」、2つ目の問い（「本当に作り直しますか。」）で「やめる」を押す（`step=1 answer=go`・`step=2 answer=cancel`）。1・2のどちらの後にも `swap begin` が無く、置き場と棚の一覧が変わっていない。
+3. もう一度選び、2つとも進める → `swap begin kind=recreate source=- name=-`・`backup done trigger=swap name=<w> … shelf=…`・`shelve done name=<s> reason=recreate ms=… utterances=… diaries=…`・`creation show` がこの順に出て、会話の窓とトレイのアイコンが消え、キャラ作りの画面が出る。
+4. 棚の `<s>/` に `utsushimi.db`・`persona/core.md`・`persona/style.md`・`persona/origin.md`・`shelf.json` があり、`utsushimi.db-wal`・`-shm` が無い。
+5. `<s>/utsushimi.db` を読み取り専用で開き、`PRAGMA integrity_check` が `ok`、`utterances`・`diaries`・`persona_seal` の行数が写し `<w>` の DB と同じ。`<s>/persona/` の3ファイルの SHA-256 が `<w>/persona/` の物と同じ。
+6. `shelf.json` のキーが `at`・`reason`・`name`・`utterances`・`diaries`・`persona`・`version` だけで、発言と日記の本文が無い。
+
+### S-39 棚から戻す（T10。禁則「記憶を失わない」）
+
+1. S-38 の続きで、新しいキャラ B を作って確定し（`persona sealed`）、会話の窓で1往復話す。
+2. トレイの「キャラを戻す…」→ 一覧の小窓に「しまったキャラ」と「写し」が分かれて、それぞれ新しい順に、名前・日時・発言の数・日記の数つきで並ぶ。
+3. 前のキャラ A の行の「戻す」→ 確かめの小窓（既定は「やめる」）で「戻す」→ `swap begin kind=restore source=shelf name=<s>`・`shelve done name=<b> reason=swap`・`restore done source=shelf name=<s> ms=…`・`persona ok`・`show via=restore` がこの順に出る。`persona changed`・`persona unsealed` が無い（固め直しの小窓が出ない）。
+4. 会話の窓の帯の下の欄に、A の名前で A の発言が並び、B のお試しと会話の発言が無い。棚に `<s>/` が無く `<b>/` がある。
+5. 3往復話せる（`send id=`・`reply id=` が3組）。
+
+### S-40 繰り返しても変わらない（T10）
+
+1. S-39 の置き場で、「キャラを戻す…」で A と B を交互に3回ずつ戻し、戻すたびに1往復話す。
+2. 各 `shelve done`・`restore done` の `utterances=`・`diaries=` が、そのキャラの前の値に、間に足された発言（`greet id=`・`send id=`・`reply id=`）の数を足した値と同じ。
+3. 終わった後、置き場と棚の各 DB の `persona_seal` の行数が最初と同じで、A と B の `persona/core.md`・`style.md` の SHA-256 が、A は S-38 の棚の物、B は確定のときの `persona sealed` の値と同じ。
+
+### S-41 写しから戻す（T10）
+
+1. 写しが2つ以上ある置き場で起動し、「キャラを戻す…」の一覧の「写し」から1つ `<r>` を選ぶ。選ぶ前に `<r>/backup.json` と `<r>/persona/` の3ファイルの SHA-256 を控える。`config.toml` は触らず、コマンドも打たない。
+2. 確かめの小窓で「戻す」→ `swap begin kind=restore source=backup name=<r>`・`shelve done … reason=swap`・`restore done source=backup name=<r>` が出て、欄に写しを取った時点までの会話が並ぶ。
+3. 写し `<r>/` が残っていて、1で控えた SHA-256 が変わっていない。戻す前のキャラが棚にある（`shelve done` の `name=`）。
+
+### S-42 キャラ作りの画面から戻す（T10）
+
+1. S-38 の3まで進めて、キャラ作りの画面の「しまったキャラから戻す…」→ 一覧から前のキャラを選んで戻す → `creation show` の後に `persona sealed` が無いまま、`swap begin kind=restore source=shelf`・`shelve skipped reason=empty`・`restore done` が出て、会話の窓に替わる（キャラ作りの画面は消える）。
+2. もう一度作り直してキャラ作りの画面を出し、候補を選んでお試しで1往復話した後（`trial send id=`）、キャラ作りの画面を閉じる（本アプリが終わる）。
+3. 起動し直す → キャラ作りの画面が出る。「しまったキャラから戻す…」で戻す → `shelve done … reason=swap` が出て、その棚の `shelf.json` の `name` が「（作りかけ）」。
+
+### S-43 失敗したらやめる（T10）
+
+1. 発言のある置き場の `[backup] dir` を存在しないドライブ（例：`'Q:\nowhere'`）にして起動する（S-37 と同じく、起動の写しの知らせが出る）。
+2. 「キャラを作り直す…」を2つとも進める → `swap failed step=backup reason=…`（WARNING）が出て、`shelve done` が無く、会話の窓のまま、欄の末尾に【お知らせ】「キャラを入れ替えられませんでした（backup：…）。今のキャラのまま続けます。」が出る。
+3. 1往復話せる（`send id=`・`reply id=`）。棚と置き場の一覧が変わっていない。終わったら設定を戻す。
+
+### S-44 写しに棚が入る（T10）
+
+1. 棚にキャラが1体以上ある置き場で起動する → `backup done trigger=startup name=<n> … shelf=<k>` の `<k>` が、棚の日時の名前のフォルダの数と同じ。
+2. 写しの `<n>/shelf/` のフォルダの名前の並びが棚と同じで、各 `utsushimi.db` の `utterances` の行数が棚の物と同じ。
+
 ## 画面の目視チェックリスト（L-5・B-11）
 
 画面に関わる変更をしたタスクでは、実起動して次を目で見る。
@@ -305,3 +354,12 @@ T9 からは、起動のたびに写しができる。確かめの置き場 `<�
 - [ ] お試し：題・注意書き・やり取りの欄・入力欄・「送信」「やり直す」「確定」が欠けずに見え、返事を待つ間はボタンが押せない
 - [ ] 失敗：理由の文が読め、入力欄に入れた言葉が残っている
 - [ ] 確定の後の会話の窓：キャラの発言に、その子の名前（C1）が付いている
+
+しまう・戻す（T10）：
+
+- [ ] トレイのメニュー：「表示」「隠す」「キャラを作り直す…」「キャラを戻す…」「終了」が欠けずに読め、区切りの線が「隠す」の後と「終了」の前にある
+- [ ] 作り直すの問い2つ：問いの文・説明・「しまって作り直す」（2つ目は「作り直す」）と「やめる」が欠けずに読め、「やめる」が既定（強調）になっている
+- [ ] 一覧の小窓：説明・「しまったキャラ」「写し（自動で取ったもの）」の見出し・各行（名前・日時・発言・日記）と「戻す」が欠けずに読め、多いときは縦にスクロールでき、「やめる」が押せる。読めない物は「読めない」と出て「戻す」が押せない
+- [ ] 戻すの確かめの小窓：文と「戻す」「やめる」が欠けずに読め、「やめる」が既定になっている
+- [ ] キャラ作りの画面：最初のページの左下に「しまったキャラから戻す…」が、右下の「作る」と重ならずにある
+- [ ] 戻した後の会話の窓：欄のキャラの発言に付く名前が戻したキャラの物で、前のキャラの発言が混ざっていない（上の帯は「Utsushimi」のまま）
