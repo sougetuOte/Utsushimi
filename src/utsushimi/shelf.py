@@ -8,10 +8,9 @@
 import json
 import shutil
 from datetime import datetime, timedelta
-from importlib.metadata import version
 from pathlib import Path
 
-from . import DATA, backup, persona
+from . import DATA, VERSION, backup, persona
 
 ROOT = DATA / "shelf"
 LABEL = "shelf.json"
@@ -37,7 +36,7 @@ def put_away(reason: str, name: str, counts: dict[str, int]) -> str:
         "utterances": counts["utterances"],
         "diaries": counts["diaries"],
         "persona": persona.hashes(DATA / "persona"),
-        "version": version("utsushimi"),
+        "version": VERSION,
     }
     tmp.mkdir()
     moved = []

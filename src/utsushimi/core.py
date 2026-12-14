@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 from PySide6.QtCore import QObject, Signal
 
-from . import DATA, DATA_SOURCE, REPO, backup, creation, llm, persona, shelf
+from . import DATA, DATA_SOURCE, REPO, VERSION, backup, creation, llm, persona, shelf
 from .memory import Memory
 
 log = logging.getLogger("utsushimi")
@@ -28,6 +28,7 @@ RECALL = 5     # 検索で引く昔の発言の数（design.md §4.2 の 2）
 IDLE = 60      # 主人の入力が止んでから、行動予定の活性の計算を再開するまでの秒数（design.md §4.7）
 DIARY_TIMEOUT = 60  # 終了のときの日記を待つ上限の秒数（design.md §4.6）
 PERSONA_DIR = DATA / "persona"
+ASSUMED = "0.1.0"  # 版の無い lifecycle の行（T10 までの本体が記録した）の版
 
 # 文脈の 1：固定の指示（design.md §4.2）
 INSTRUCTIONS = """あなたは主人のデスクトップに常駐する相棒です。下に書く「人格の根っこ」の人物として、日本語で主人と話します。
@@ -110,6 +111,7 @@ class Core:
         self.backup_due = False  # 行動予定「日付をまたいだら写しを取る」の活性
         self.notice = None       # 起動の写しの失敗の知らせ。会話の窓に履歴を並べた後で出す
         self.swapping = False    # しまう・戻すの途中（入力とキャラ作りの操作を受けない）
+        self.changes = ""        # 本体の変化（T11）。版が上がった起動の間だけ、挨拶と返事の文脈に入れる
 
     # ── 画面のスレッドから呼ぶ口（値だけを渡す） ──
 
@@ -171,9 +173,10 @@ class Core:
         h, m = self.config["memory"]["day_start"].split(":")
         self.day_offset = timedelta(hours=int(h), minutes=int(m))
         log.info("data dir=%s", DATA_SOURCE)
-        prev = self.memory.begin_session(os.getpid())
+        prev, prev_version = self.memory.begin_session(os.getpid(), VERSION)
         rows = self.memory.utterances()
         log.info("start console=%s prev_shutdown=%s loaded=%d", self.console, prev, len(rows))
+        self._check_version(prev_version)
         if prev == "unclean":
             log.info("前回は正しく終わらなかった")
         target = self.config["llm"]["target"]
@@ -281,13 +284,34 @@ class Core:
              "cache_control": {"type": "ephemeral"}},
         ]
 
-    def _system(self, texts: dict[str, str], memory: str = "") -> list[dict]:
+    def _system(self, texts: dict[str, str], memory: str = "", changes: str = "") -> list[dict]:
         now = datetime.now()
         blocks = self._persona_blocks(texts)
         if memory:
             blocks.append({"type": "text", "text": memory})
         blocks.append({"type": "text", "text": f"今は {now:%Y-%m-%d}（{WEEKDAYS[now.weekday()]}）{now:%H:%M} です。"})
+        if changes:  # 文脈の 5 の後（T11。N-2）
+            blocks.append({"type": "text", "text": "# 本体の変化\n\n前回の起動の後、あなたが動いている本体が新しくなった。"
+                                                  "変わったことは次のとおり。\n\n" + changes})
         return blocks
+
+    # ── 本体の版（T11。N-2） ──
+
+    def _check_version(self, prev: str | None):
+        """前回の起動の版と今の版を比べ、上がっていれば、その間の「変わったこと」をこの起動の間の文脈に入れる。
+
+        prev は begin_session が返した前回の版（前の行が無ければ None、版の無い行なら空の文字列）。
+        """
+        if prev is None:  # そのキャラの最初の起動
+            source, prev, changed = "none", "none", "first"
+        else:
+            source = "column" if prev else "assumed"
+            prev = prev or ASSUMED
+            old, new = _vkey(prev), _vkey(VERSION)
+            changed = "up" if new > old else "same" if new == old else "down"
+        notes = _notes(prev, VERSION) if changed == "up" else []
+        self.changes = "\n\n".join(notes)
+        log.info("version now=%s prev=%s prev_source=%s changed=%s notes=%d", VERSION, prev, source, changed, len(notes))
 
     def _memory_text(self, diaries: list, recalled: list) -> str:
         """文脈の 4：直近の日記（Warm）と、検索で引いた昔の発言（Cold）。"""
@@ -315,7 +339,7 @@ class Core:
         talk = self.memory.since(start)
         keep = 1 if kind == "reply" else 0
         limit = self.config["context"]["limit"]
-        fixed = sum(len(b["text"]) for b in self._system(self.persona.texts))
+        fixed = sum(len(b["text"]) for b in self._system(self.persona.texts, changes=self.changes))  # 本体の変化も削らない
 
         def size():
             return fixed + len(self._memory_text(diaries, recalled)) + sum(len(r[2]) for r in talk) + len(cue or "")
@@ -338,9 +362,9 @@ class Core:
         total = size()
         if total > limit:
             log.info("context over limit=%d total=%d", limit, total)
-        log.info("context kind=%s limit=%d total=%d fixed=%d recall=%d diary=%d today=%d",
-                 kind, limit, total, fixed, len(recalled), len(diaries), len(talk))
-        return self._system(self.persona.texts, self._memory_text(diaries, recalled)), [r[1:] for r in talk]
+        log.info("context kind=%s limit=%d total=%d fixed=%d recall=%d diary=%d today=%d changes=%d",
+                 kind, limit, total, fixed, len(recalled), len(diaries), len(talk), len(self.changes))
+        return self._system(self.persona.texts, self._memory_text(diaries, recalled), self.changes), [r[1:] for r in talk]
 
     async def _call(self, kind: str, system: list[dict], history: list, out: Out, cue: str | None = None):
         """LLM を呼び、使用量をログに残す。失敗は out で画面に知らせて None を返す。"""
@@ -544,7 +568,7 @@ class Core:
             self.persona = None
             self.draft = None
             if kind == "recreate":
-                self._reopen()
+                self._check_version(self._reopen())
                 self.signals.hide_all.emit()
                 self.signals.creation_show.emit()
                 return
@@ -558,10 +582,11 @@ class Core:
                 if shelved:  # しまったキャラを置き場へ戻す
                     shelf.take_out(shelved)
                 return self._swap_failed("restore", type(e).__name__, current)
-            self._reopen()
+            prev_version = self._reopen()
             counts = self.memory.counts()
             log.info("restore done source=%s name=%s ms=%d utterances=%d diaries=%d", source, folder,
                      (time.monotonic() - t0) * 1000, counts["utterances"], counts["diaries"])
+            self._check_version(prev_version)
             state = await self._load_persona()
             if state == "ok":
                 self._open_chat("restore")
@@ -571,11 +596,15 @@ class Core:
         finally:
             self.swapping = False
 
-    def _reopen(self):
-        """置き場の DB を開き直し、起動と同じく lifecycle の始まりを記録する。"""
+    def _reopen(self) -> str | None:
+        """置き場の DB を開き直し、起動と同じく lifecycle の始まりを記録する。前回の版（begin_session の値）を返す。
+
+        入れ替えをやめて今のキャラの DB を開き直すときは、版を比べ直さない（本体の変化はこの起動の間、そのまま入れる）。
+        """
         self.memory = Memory(DATA / "utsushimi.db")
-        self.memory.begin_session(os.getpid())
+        _, prev_version = self.memory.begin_session(os.getpid(), VERSION)
         self.started = datetime.now()
+        return prev_version
 
     def _swap_failed(self, step: str, reason: str, current):
         """入れ替えをやめた。DB が閉じていれば開き直し、今のキャラのまま続ける。"""
@@ -698,6 +727,26 @@ class Core:
         self.done.set()
         self.signals.finished.emit()
         self.stopped.set()
+
+
+def _vkey(version: str) -> tuple[int, ...]:
+    """版を「.」で区切った数の並びとして比べる。"""
+    return tuple(int(n) for n in version.split("."))
+
+
+def _notes(prev: str, now: str) -> list[str]:
+    """CHANGES.md の、prev より新しく now までの見出しの文を、古い順に返す。now の見出しが無ければログに残す。"""
+    sections, key = {}, None
+    for line in (REPO / "CHANGES.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            key = line[3:].strip()
+            sections[key] = []
+        elif key:
+            sections[key].append(line)
+    if now not in sections:
+        log.warning("version notes missing version=%s", now)
+    picked = sorted((v for v in sections if _vkey(prev) < _vkey(v) <= _vkey(now)), key=_vkey)
+    return ["\n".join(sections[v]).strip() for v in picked]
 
 
 def _shift(offset: timedelta) -> str:

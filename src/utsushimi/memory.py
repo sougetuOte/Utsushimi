@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS lifecycle(
     pid INTEGER NOT NULL,
     started_at TEXT NOT NULL,
     ended_at TEXT,
-    via TEXT
+    via TEXT,
+    version TEXT             -- 起動した本体の版（T11。T10 までの本体で記録した行は空）
 );
 CREATE TABLE IF NOT EXISTS diaries(
     id INTEGER PRIMARY KEY,
@@ -54,19 +55,24 @@ class Memory:
         self.db.execute("PRAGMA synchronous=FULL")
         indexed = self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'utterances_fts'").fetchone()
         self.db.executescript(SCHEMA)
+        if "version" not in {r[1] for r in self.db.execute("PRAGMA table_info(lifecycle)")}:
+            self.db.execute("ALTER TABLE lifecycle ADD COLUMN version TEXT")  # T10 までの本体で作った DB
         if not indexed:  # T4 より前に作った DB：それまでの発言も検索に入れる
             self.db.execute("INSERT INTO utterances_fts(utterances_fts) VALUES('rebuild')")
         self.db.commit()
         self.session = None
 
-    def begin_session(self, pid: int) -> str:
-        """起動を記録し、前回の終わり方（clean / unclean / none）を返す。"""
-        row = self.db.execute("SELECT ended_at FROM lifecycle ORDER BY id DESC LIMIT 1").fetchone()
+    def begin_session(self, pid: int, version: str) -> tuple[str, str | None]:
+        """起動を今の本体の版で記録し、前回の終わり方（clean / unclean / none）と前回の版を返す。
+
+        前回の版は、前の行が無ければ None、前の行に版が無ければ（T10 までの本体の行）空の文字列。
+        """
+        row = self.db.execute("SELECT ended_at, version FROM lifecycle ORDER BY id DESC LIMIT 1").fetchone()
         prev = "none" if row is None else ("clean" if row[0] else "unclean")
-        cur = self.db.execute("INSERT INTO lifecycle(pid, started_at) VALUES(?, ?)", (pid, _now()))
+        cur = self.db.execute("INSERT INTO lifecycle(pid, started_at, version) VALUES(?, ?, ?)", (pid, _now(), version))
         self.db.commit()
         self.session = cur.lastrowid
-        return prev
+        return prev, None if row is None else (row[1] or "")
 
     def end_session(self, via: str):
         self.db.execute("UPDATE lifecycle SET ended_at = ?, via = ? WHERE id = ?", (_now(), via, self.session))
