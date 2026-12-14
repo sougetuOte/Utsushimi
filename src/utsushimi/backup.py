@@ -11,10 +11,9 @@ import shutil
 import sqlite3
 import time
 from datetime import date, datetime, timedelta
-from importlib.metadata import version
 from pathlib import Path
 
-from . import DATA
+from . import DATA, VERSION
 
 log = logging.getLogger("utsushimi")
 
@@ -73,7 +72,7 @@ def take(config: dict, trigger: str, protect: str | None = None) -> str | None:
             # キャラ作りの途中で入れ替えるとき（T10）は人格のファイルが無いので、ある分だけ
             "persona": {f: hashlib.sha256((tmp / "persona" / f).read_bytes()).hexdigest()
                         for f in ("core.md", "style.md") if (tmp / "persona" / f).exists()},
-            "version": version("utsushimi"),
+            "version": VERSION,
         }
         (tmp / "backup.json").write_text(json.dumps(label, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.rename(root / name)

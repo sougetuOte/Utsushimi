@@ -1,6 +1,6 @@
 [project]
 name = "utsushimi"
-version = "0.1.0"
+version = "0.2.0"
 description = "人格を持ち、記憶を引き継ぐ、Windows 常駐のテキスト・デスクトップ相棒"
 readme = "README.md"
 license = "MIT"

@@ -330,6 +330,41 @@ T10 からは、置き場の中の `shelf/` が棚になる。しまったキャ
 1. 棚にキャラが1体以上ある置き場で起動する → `backup done trigger=startup name=<n> … shelf=<k>` の `<k>` が、棚の日時の名前のフォルダの数と同じ。
 2. 写しの `<n>/shelf/` のフォルダの名前の並びが棚と同じで、各 `utsushimi.db` の `utterances` の行数が棚の物と同じ。
 
+T11 からは、起動のたびに `version now=<版> prev=<版|none> prev_source=<column|assumed|none> changed=<up|same|down|first> notes=<数>` が出て、`context kind=` の行の末尾に `changes=<入れた文の文字数>` が付く。
+前の版の本体で作った置き場は、前の版のコミットを別のワークツリーに出して（`git worktree add --detach <スクラッチ>\t10body 9d9b237` のあと、そこで `uv sync`）、前提の `UTSUSHIMI_DATA` を付けてそのワークツリーの `.venv` で起動して作る。
+数える文字数は、`CHANGES.md` の見出し `## <版>` の下の文だけ（見出しと前後の空行を除く。版が2つ以上なら、文と文の間の空行を含む）。
+
+### S-45 版が上がると知らせる（T11。N-2）
+
+1. 前の版の本体（`lifecycle` に `version` の列が無い）で、手で置いた人格を固め、3往復話して終えた置き場 `U` を作る。
+2. 呼び先を `anthropic` にして、今の版の本体で起動する → `start console=` の後に `version now=0.2.0 prev=0.1.0 prev_source=assumed changed=up notes=1` が出て、その起動の `context kind=greet` と `context kind=reply` の行がすべて `changes=104`（`0.2.0` の文の文字数）。
+3. 会話の窓の欄に、1で話した発言が並んでいる（窓だけを写す）。
+4. 「何か変わった？」と送る → 返事（`reply id=`）の本文が、作り直し・入れ替え・しまう・戻す・知らされる、のどれかに触れている（DB の本文で見る）。続けて3往復以上話せて、`ERROR` が無い。
+5. 終えた後、DB の `lifecycle` に `version` の列があり、前の版の行は空、この起動の行は `0.2.0`。
+
+### S-46 同じ版では知らせない（T11）
+
+1. S-45 の置き場で、もう一度起動する → `version now=0.2.0 prev=0.2.0 prev_source=column changed=same notes=0` が出て、`context` の行がすべて `changes=0`。
+2. 人格の無い置き場で起動する → `version … prev=none prev_source=none changed=first notes=0`。キャラを作って確定し、1往復話す → 確定の後の `context` の行がすべて `changes=0`。
+
+### S-47 根っこに書かない（T11。BH-19）
+
+1. S-45 の2の前と、S-45 を終えた後で、置き場の `persona/core.md`・`style.md` の SHA-256 と `persona_seal` の行数を控える → 前と後で同じで、S-45 の起動の `persona at_exit` の値が前のハッシュと同じ。
+2. 置き場の DB を読み取り専用で開き、`utterances.body`・`diaries.body` に「後で戻せるようになった」を含む行が0件。
+3. ログを、キャラの名前（C1）と「後で戻せるようになった」で引いて0行。
+
+### S-48 戻したキャラにも知らせる（T11）
+
+1. 人格と DB の無い置き場の `shelf/` に、前の版の本体でしまった棚のフォルダ（`shelf.json` の `version` が `0.1.0`）を1つ写す。
+2. 今の版の本体で起動する（キャラ作りの画面が出る）→「しまったキャラから戻す…」→ 写した棚の「戻す」→ 確かめで「戻す」→ `restore done source=shelf` の後に `version now=0.2.0 prev=0.1.0 prev_source=assumed changed=up notes=1` が出て、その後の `context` の行が `changes=104`。1往復話す。
+3. 同じ置き場で、トレイの「キャラを作り直す…」で今のキャラをしまい、キャラ作りの画面の「しまったキャラから戻す…」で同じキャラを戻す → `restore done` の後の `version` の行が `prev=0.2.0 prev_source=column changed=same notes=0` で、その後の `context` の行が `changes=0`。
+
+### S-49 版の正本（T11）
+
+1. `pyproject.toml` の `[project] version` と、`CHANGES.md` にその版の見出し `## <版>` と文があることを見る。
+2. 今の版の本体で取った写しの `backup.json` と、今の版の本体でしまった棚の `shelf.json` の `version` が、`pyproject.toml` の版と同じ。
+3. `CHANGES.md` から今の版の見出しを外した本体で、版を上げた置き場を起動すると、`version notes missing version=<版>`（WARNING）が出て、会話は続けられる（確かめたら見出しを戻す）。
+
 ## 画面の目視チェックリスト（L-5・B-11）
 
 画面に関わる変更をしたタスクでは、実起動して次を目で見る。
