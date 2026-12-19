@@ -131,7 +131,8 @@ class ChatWindow(QWidget):
             return QPoint(max(a.left(), min(pos.x(), a.left() + a.width() - size.width())),
                           max(a.top(), min(pos.y(), a.top() + a.height() - size.height())))
 
-        return inside(min(areas, key=lambda a: (inside(a) - pos).manhattanLength()), self.rect())
+        # 表示の倍率が 1.25 などのとき、実の画素への丸めで右と下が1画素はみ出すので、1だけ余らせる
+        return inside(min(areas, key=lambda a: (inside(a) - pos).manhattanLength()), self.rect().adjusted(0, 0, 1, 1))
 
     def moveEvent(self, e):
         self.settle.start()
@@ -200,6 +201,11 @@ class ChatWindow(QWidget):
         bar.setValue(bar.maximum())
 
     def append_line(self, speaker, body):
+        last = self.transcript.document().lastBlock()
+        if last.text() == f"{self.names['companion']}：":  # 1文字も届かないうちに取り消した反応や挨拶は、名前だけの行を残さない
+            cursor = QTextCursor(last)
+            cursor.select(QTextCursor.BlockUnderCursor)
+            cursor.removeSelectedText()
         self.add(lambda: self.transcript.append(f"{self.names[speaker]}：{body}"))
 
     def append_notice(self, text):
