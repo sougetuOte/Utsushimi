@@ -1,18 +1,21 @@
 """画面：会話の窓・キャラ作りの画面・トレイ（design.md §3）。画面のスレッドだけで動き、核とは値だけをやり取りする。"""
 import html
+import json
 import logging
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
-                               QProgressBar, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
                                QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget)
 
 from . import DATA
 
 log = logging.getLogger("utsushimi")
 
-EDGE = 8  # 外周の縁（ヘリ）。突っつきは T7 で足す
+EDGE = 8  # 外周の縁（ヘリ）。ここを押すと突っつきになる（保護指定1）
+SETTLE = 1000  # 窓が動かなくなってから、位置を残すまでのミリ秒
+WINDOW_FILE = DATA / "window.json"  # 最前面と窓の位置。主人の設定（config.toml）は本体が書き換えない
 NAMES = {"master": "あなた", "companion": "Utsushimi"}  # キャラの名前は人格を読んだら C1 に替える
 METHOD_HINTS = {
     "omakase": "キーワードを2〜3個（例：元気、歴史好き、朝型）",
@@ -35,6 +38,7 @@ class ChatWindow(QWidget):
         self.core = core
         self.busy = False
         self.names = dict(NAMES)
+        self.topmost = False
         self.setWindowTitle("Utsushimi")
         # 枠なし、タスクバーに出さない（Qt のツール窓。入口はトレイ。BH-03）
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
@@ -48,7 +52,7 @@ class ChatWindow(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(EDGE + 4, EDGE, EDGE + 4, EDGE + 4)
-        bar = Bar()
+        self.bar = bar = Bar()
         row = QHBoxLayout(bar)
         row.setContentsMargins(4, 0, 0, 0)
         row.addWidget(QLabel("Utsushimi"), 1)
@@ -80,6 +84,75 @@ class ChatWindow(QWidget):
         s.reply_failed.connect(self.on_reply_failed)
         s.notice.connect(self.append_notice)
 
+        self.settle = QTimer(self, singleShot=True, interval=SETTLE)
+        self.settle.timeout.connect(self.save_position)
+        self.saved = None  # 最後に残した（または戻した）位置
+        self.restore_state()
+
+    # ── 突っつき（保護指定1。BH-05） ──
+
+    def mousePressEvent(self, e):
+        """子の部品が受けなかった押下だけが届く。縁なら、どの辺かと一緒に核へ渡す（角は上下の辺に数える）。"""
+        x, y = int(e.position().x()), int(e.position().y())
+        side = ("top" if y < EDGE else "bottom" if y >= self.height() - EDGE else
+                "left" if x < EDGE else "right" if x >= self.width() - EDGE else None)
+        if side and e.button() == Qt.LeftButton:
+            self.core.poke(x, y, side)
+
+    # ── 最前面と窓の位置（BH-02・B-11） ──
+
+    def restore_state(self):
+        """前の起動の最前面と位置に戻す。無ければ既定で始め、読めなければ既定で始めて知らせをログに残す。"""
+        if not WINDOW_FILE.exists():
+            return
+        try:
+            state = json.loads(WINDOW_FILE.read_text(encoding="utf-8"))
+            topmost, pos = bool(state["topmost"]), QPoint(state["x"], state["y"])
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
+            log.warning("window state invalid reason=%s", type(e).__name__)
+            return
+        if topmost:
+            self.topmost = True
+            self.setWindowFlag(Qt.WindowStaysOnTopHint)
+            log.info("topmost on via=start")
+        self.saved = self.on_screen(pos)
+        self.move(self.saved)
+        log.info("position restored x=%d y=%d moved=%s", self.saved.x(), self.saved.y(),
+                 "no" if self.saved == pos else "yes")
+
+    def on_screen(self, pos):
+        """上の帯の中央がどの画面の作業領域にも無ければ、いちばん近い画面の中に全体が入る位置を返す。あれば pos のまま。"""
+        grip = pos + QPoint(self.width() // 2, EDGE + self.bar.sizeHint().height() // 2)
+        areas = [s.availableGeometry() for s in QGuiApplication.screens()]
+        if any(a.contains(grip) for a in areas):
+            return pos
+
+        def inside(a, size=QRect(0, 0, 1, 1)):  # 領域 a の中で、大きさ size の物がいちばん近くに収まる位置
+            return QPoint(max(a.left(), min(pos.x(), a.left() + a.width() - size.width())),
+                          max(a.top(), min(pos.y(), a.top() + a.height() - size.height())))
+
+        # 表示の倍率が 1.25 などのとき、実の画素への丸めで右と下が1画素はみ出すので、1だけ余らせる
+        return inside(min(areas, key=lambda a: (inside(a) - pos).manhattanLength()), self.rect().adjusted(0, 0, 1, 1))
+
+    def moveEvent(self, e):
+        self.settle.start()
+
+    def save_position(self):
+        if self.pos() != self.saved:
+            self.save_state()
+            self.saved = self.pos()
+            log.info("position saved x=%d y=%d", self.x(), self.y())
+
+    def save_state(self):
+        WINDOW_FILE.write_text(json.dumps({"topmost": self.topmost, "x": self.x(), "y": self.y()}), encoding="utf-8")
+
+    def set_topmost(self, on):
+        """トレイの「最前面」。窓の側の旗だけを替える（部品の setWindowFlag は、出ている窓をいったん隠す）。"""
+        self.topmost = on
+        self.windowHandle().setFlag(Qt.WindowStaysOnTopHint, on)
+        log.info("topmost %s via=tray", "on" if on else "off")
+        self.save_state()
+
     # ── 窓の出し入れ ──
 
     def closeEvent(self, e):  # Alt+F4 も隠すだけ。終了はトレイから
@@ -91,9 +164,14 @@ class ChatWindow(QWidget):
         log.info("hide via=%s", via)
 
     def show_window(self, via):
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        if via == "startup":  # サインインで立ち上がった：主人の入力先を奪わない（D20）
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            self.show()
+            self.setAttribute(Qt.WA_ShowWithoutActivating, False)
+        else:
+            self.show()
+            self.raise_()
+            self.activateWindow()
         self.input.setFocus()
         log.info("show via=%s", via)
 
@@ -106,14 +184,34 @@ class ChatWindow(QWidget):
         self.input.clear()
         self.busy = True
         self.send_button.setEnabled(False)
+        self.to_end()
         self.core.submit(text)
 
+    def add(self, write):
+        """欄の末尾に足す。足す前に末尾が見えていたときだけ追い、主人が上を読んでいる間は動かさない。"""
+        bar = self.transcript.verticalScrollBar()
+        # 窓を最初に出したとき、Qt は文書の余白の分だけ末尾の手前で止まる。そこも末尾とみなす
+        at_end = bar.value() >= bar.maximum() - self.transcript.document().documentMargin()
+        write()
+        if at_end:
+            self.to_end()
+
+    def to_end(self):
+        bar = self.transcript.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
     def append_line(self, speaker, body):
-        self.transcript.append(f"{self.names[speaker]}：{body}")
+        last = self.transcript.document().lastBlock()
+        if last.text() == f"{self.names['companion']}：":  # 1文字も届かないうちに取り消した反応や挨拶は、名前だけの行を残さない
+            cursor = QTextCursor(last)
+            cursor.select(QTextCursor.BlockUnderCursor)
+            cursor.removeSelectedText()
+        self.add(lambda: self.transcript.append(f"{self.names[speaker]}：{body}"))
 
     def append_notice(self, text):
         """本アプリからの知らせ。キャラの発言と見分けられるよう、名前を付けずに色を変えて1行で出す。"""
-        self.transcript.append(f'<span style="color:#e0af68;">【お知らせ】{html.escape(text)}</span>')
+        self.add(lambda: self.transcript.append(
+            f'<span style="color:#e0af68;">【お知らせ】{html.escape(text)}</span>'))
         # 次に足す行が知らせの色を継がないように、文字の体裁を戻す
         self.transcript.setCurrentCharFormat(QTextCharFormat())
 
@@ -126,13 +224,12 @@ class ChatWindow(QWidget):
             self.append_line(speaker, body)
 
     def on_reply_started(self):
-        self.transcript.append(f"{self.names['companion']}：")
+        self.add(lambda: self.transcript.append(f"{self.names['companion']}："))
 
     def on_reply_text(self, text):
-        cursor = self.transcript.textCursor()
+        cursor = QTextCursor(self.transcript.document())
         cursor.movePosition(QTextCursor.End)
-        cursor.insertText(text)
-        self.transcript.ensureCursorVisible()
+        self.add(lambda: cursor.insertText(text))
 
     def on_reply_done(self):
         self.busy = False
@@ -400,12 +497,19 @@ class CreationWindow(QWidget):
         self.core.confirm()
 
 
+def run_dialog(box):
+    """小窓を出して、閉じるまで待つ。会話の窓が最前面なら、後ろに隠れて押せなくならないように小窓も最前面にする。"""
+    if any(isinstance(w, ChatWindow) and w.topmost for w in QApplication.topLevelWidgets()):
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+    box.exec()
+
+
 def notify_persona_broken(core, lines):
     """人格のファイルが壊れている（BH-25）。閉じたら終わる。"""
     box = QMessageBox(QMessageBox.Critical, "Utsushimi", "人格のファイルが壊れているため、起動を止めます。",
                       QMessageBox.Close)
     box.setInformativeText("\n".join(lines) + f"\n\n直してから、もう一度起動してください。\n場所：{DATA / 'persona'}")
-    box.exec()
+    run_dialog(box)
     core.shutdown("persona_broken")
 
 
@@ -417,7 +521,7 @@ def ask_reseal(core, kind):
     box.setInformativeText("この内容で固め直すと、次の起動からは知らせません。")
     reseal = box.addButton("この内容で固め直す", QMessageBox.AcceptRole)
     box.addButton("このまま使う", QMessageBox.RejectRole)
-    box.exec()
+    run_dialog(box)
     core.answer_seal(box.clickedButton() is reseal)
 
 
@@ -433,7 +537,7 @@ def ask_recreate(core, name):
         cancel = box.addButton("やめる", QMessageBox.RejectRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
-        box.exec()
+        run_dialog(box)
         answer = "go" if box.clickedButton() is go else "cancel"
         log.info("recreate ask step=%d answer=%s", step, answer)
         if answer == "cancel":
@@ -496,7 +600,7 @@ class RestoreDialog(QDialog):
         cancel = box.addButton("やめる", QMessageBox.RejectRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
-        box.exec()
+        run_dialog(box)
         if box.clickedButton() is go:
             self.chosen = e
             self.accept()
@@ -505,7 +609,7 @@ class RestoreDialog(QDialog):
 def choose_restore(core, entries):
     """一覧の小窓を出し、選ばれたら核に戻すよう頼む。"""
     dialog = RestoreDialog(entries)
-    dialog.exec()
+    run_dialog(dialog)
     if dialog.chosen:
         core.restore(dialog.chosen["source"], dialog.chosen["folder"])
 
@@ -525,6 +629,7 @@ def make_tray(win, core):
     menu = QMenu()
     menu.addAction(QAction("表示", menu, triggered=lambda: win.show_window("tray")))
     menu.addAction(QAction("隠す", menu, triggered=lambda: win.hide_window("tray")))
+    menu.addAction(QAction("最前面", menu, checkable=True, checked=win.topmost, triggered=win.set_topmost))
     menu.addSeparator()
     # 問いはメニューが閉じてから出す（支援技術から項目を押したときも、押した側の呼び出しの中で小窓を待たない）
     menu.addAction(QAction("キャラを作り直す…", menu,

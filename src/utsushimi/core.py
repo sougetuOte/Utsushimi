@@ -27,6 +27,8 @@ WARM_DAYS = 5  # 文脈に入れる直近の日記の日数（design.md §4.1 �
 RECALL = 5     # 検索で引く昔の発言の数（design.md §4.2 の 2）
 IDLE = 60      # 主人の入力が止んでから、行動予定の活性の計算を再開するまでの秒数（design.md §4.7）
 DIARY_TIMEOUT = 60  # 終了のときの日記を待つ上限の秒数（design.md §4.6）
+POKE_EFFORT = "low"  # 突っつきの反応の effort（design.md §4.9）
+POKE_REST = 5  # 前の反応が終わってから、次の突っつきを受けるまでの秒数（うるさくしない）
 PERSONA_DIR = DATA / "persona"
 ASSUMED = "0.1.0"  # 版の無い lifecycle の行（T10 までの本体が記録した）の版
 
@@ -38,6 +40,10 @@ INSTRUCTIONS = """あなたは主人のデスクトップに常駐する相棒�
 - チャット欄での会話なので、短く自然に話す。見出しや箇条書きは使わない。"""
 
 GREETING_CUE = "起動の合図：主人が今、あなたを起動しました。今の日時に合った最初のひと言を、あなたから主人にかけてください。この合図のことには触れないでください。"
+# 突っつきの合図。今日の会話の文脈では、残した反応の前に POKED を置く（DB には書かない）
+POKED = "突っつきの合図：主人が、あなたの窓の縁を指でつつきました。"
+POKE_CUE = POKED + """つつかれたことへの、あなたらしい短いひと言を返してください。
+1〜2文、80字以内で書き、前と同じ言い方は繰り返さないでください。合図という言葉には触れないでください。"""
 WEEKDAYS = "月火水木金土日"
 DIARY_PROMPT = """次は {date} の、あなたと主人の会話です。
 
@@ -111,6 +117,7 @@ class Core:
         self.backup_due = False  # 行動予定「日付をまたいだら写しを取る」の活性
         self.notice = None       # 起動の写しの失敗の知らせ。会話の窓に履歴を並べた後で出す
         self.swapping = False    # しまう・戻すの途中（入力とキャラ作りの操作を受けない）
+        self.poke_rest_until = 0.0  # 突っつきの反応の後の休み（time.monotonic）
         self.changes = ""        # 本体の変化（T11）。版が上がった起動の間だけ、挨拶と返事の文脈に入れる
 
     # ── 画面のスレッドから呼ぶ口（値だけを渡す） ──
@@ -120,6 +127,9 @@ class Core:
 
     def submit(self, text: str):
         self.loop.call_soon_threadsafe(self._on_input, text)
+
+    def poke(self, x: int, y: int, side: str):
+        self.loop.call_soon_threadsafe(self._on_poke, x, y, side)
 
     def shutdown(self, via: str):
         self.loop.call_soon_threadsafe(self._shutdown, via)
@@ -336,41 +346,62 @@ class Core:
         recalled = self.memory.recall(query, start, RECALL) if query else []
         if kind == "reply":
             log.info("recall ids=%s", ",".join(str(r[0]) for r in recalled) or "-")
-        talk = self.memory.since(start)
+        talk = self.memory.talk(start)
         keep = 1 if kind == "reply" else 0
         limit = self.config["context"]["limit"]
         fixed = sum(len(b["text"]) for b in self._system(self.persona.texts, changes=self.changes))  # 本体の変化も削らない
 
+        def chars(row):  # 突っつきの反応は、前に置く合図と組で数える
+            return len(row[2]) + (len(POKED) if row[0] == "poke" else 0)
+
         def size():
-            return fixed + len(self._memory_text(diaries, recalled)) + sum(len(r[2]) for r in talk) + len(cue or "")
+            return fixed + len(self._memory_text(diaries, recalled)) + sum(map(chars, talk)) + len(cue or "")
 
         cuts = {"recall": [0, 0], "diary": [0, 0], "today": [0, 0]}
         while size() > limit:
             if recalled:
-                part, body = "recall", recalled.pop(0)[3]
+                part, n = "recall", len(recalled.pop(0)[3])
             elif diaries:
-                part, body = "diary", diaries.pop(0)[1]
+                part, n = "diary", len(diaries.pop(0)[1])
             elif len(talk) > keep:
-                part, body = "today", talk.pop(0)[2]
+                part, n = "today", chars(talk.pop(0))
             else:
                 break
             cuts[part][0] += 1
-            cuts[part][1] += len(body)
-        for part, (n, chars) in cuts.items():
+            cuts[part][1] += n
+        for part, (n, cut) in cuts.items():
             if n:
-                log.info("context cut part=%s n=%d chars=%d", part, n, chars)
+                log.info("context cut part=%s n=%d chars=%d", part, n, cut)
         total = size()
         if total > limit:
             log.info("context over limit=%d total=%d", limit, total)
-        log.info("context kind=%s limit=%d total=%d fixed=%d recall=%d diary=%d today=%d changes=%d",
-                 kind, limit, total, fixed, len(recalled), len(diaries), len(talk), len(self.changes))
-        return self._system(self.persona.texts, self._memory_text(diaries, recalled), self.changes), [r[1:] for r in talk]
+        pokes = sum(r[0] == "poke" for r in talk)
+        log.info("context kind=%s limit=%d total=%d fixed=%d recall=%d diary=%d today=%d changes=%d pokes=%d", kind,
+                 limit, total, fixed, len(recalled), len(diaries), len(talk) - pokes, len(self.changes), pokes)
+        history = []
+        for row in talk:
+            if row[0] == "poke":
+                history.append(("master", POKED))
+            history.append(row[1:])
+        return self._system(self.persona.texts, self._memory_text(diaries, recalled), self.changes), history
 
-    async def _call(self, kind: str, system: list[dict], history: list, out: Out, cue: str | None = None):
-        """LLM を呼び、使用量をログに残す。失敗は out で画面に知らせて None を返す。"""
+    async def _call(self, kind: str, system: list[dict], history: list, out: Out, cue: str | None = None,
+                    effort: str | None = None, since: float | None = None):
+        """LLM を呼び、最初の文字までの時間（since から。無ければ呼び出しから）と使用量をログに残す。
+        失敗は out で画面に知らせて None を返す。"""
         out.started.emit()
+        since = since or time.monotonic()
+        waiting = kind != "trial"  # お試しの会話では測らない
+
+        def on_text(text):
+            nonlocal waiting
+            if waiting:
+                waiting = False
+                log.info("first text kind=%s ms=%d", kind, (time.monotonic() - since) * 1000)
+            out.text.emit(text)
+
         try:
-            body, stop, usage = await self.llm.reply(system, history, out.text.emit, cue)
+            body, stop, usage = await self.llm.reply(system, history, on_text, cue, effort)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -398,22 +429,51 @@ class Core:
             log.info("greet id=%d stop_reason=%s", gid, result[1])
             self.signals.reply_done.emit()
 
+    def _on_poke(self, x: int, y: int, side: str):
+        """突っつかれた（design.md §4.9）。反応するか捨てるかを決める。主人の入力としては数えない（行動予定は止めない）。"""
+        if self.shutdown_calls or self.swapping or not self.persona:
+            result = "ignored"
+        elif self.task and not self.task.done():
+            result = "busy"  # 反応・挨拶・返事のどれかを作っている
+        elif time.monotonic() < self.poke_rest_until:
+            result = "cooldown"
+        else:
+            result = "react"
+        log.info("poke x=%d y=%d side=%s result=%s", x, y, side, result)
+        if result == "react":
+            self.task = self.loop.create_task(self._react())
+
+    async def _react(self):
+        """突っつきへの短い反応。終わりまで作れた物だけを種類 poke で残す。主人が送ったら _on_input が取り消す。"""
+        try:
+            system, history = self._context("poke", cue=POKE_CUE)
+            result = await self._call("poke", system, history, self.chat_out, POKE_CUE, POKE_EFFORT)
+        except asyncio.CancelledError:
+            log.info("poke cancelled")
+            raise
+        finally:
+            self.poke_rest_until = time.monotonic() + POKE_REST
+        if result:
+            pid = self.memory.add_utterance("companion", result[0], "poke")
+            log.info("poke reply id=%d stop_reason=%s", pid, result[1])
+
     def _on_input(self, text: str):
         if self.shutdown_calls or self.swapping:
             return
         self.plan_paused_until = time.monotonic() + IDLE  # 入力が止むまで、行動予定は活性にならない
         if self.task and not self.task.done():
-            self.task.cancel()  # 主人の入力が最優先。挨拶の途中なら引く
+            self.task.cancel()  # 主人の入力が最優先。挨拶や突っつきの反応の途中なら引く
         self.task = self.loop.create_task(self._converse(text))
 
     async def _converse(self, text: str):
         # 主人の発言は LLM より先にコミットする（ADR 0002・0004）。行動予定を引くのはその後（design.md §4.2 の 1）
         uid = self.memory.add_utterance("master", text)
+        since = time.monotonic()
         await self._cancel_plan("input")
         log.info("send id=%d", uid)
         self.signals.said.emit("master", text)
         system, history = self._context("reply", text)
-        result = await self._call("reply", system, history, self.chat_out)
+        result = await self._call("reply", system, history, self.chat_out, since=since)
         if result is None:
             return
         body, stop = result

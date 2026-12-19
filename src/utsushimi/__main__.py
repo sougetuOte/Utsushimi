@@ -115,7 +115,7 @@ def main():
         if via in ("creation", "restore"):  # 確定した・戻した：起動し直さずに会話の窓へ替わる
             creation.finish()
         tray.show()
-        win.show_window(via)
+        win.show_window("startup" if via == "start" and "--startup" in sys.argv else via)
 
     def second():
         """2つ目の起動に頼まれた：いま出ている画面を表に出す。"""

@@ -48,9 +48,11 @@ class Llm:
         self.effort = config["effort"]
         self.max_tokens = config["max_tokens"]
 
-    async def reply(self, system: list[dict], history: list[tuple[str, str]], on_text, cue: str | None = None):
+    async def reply(self, system: list[dict], history: list[tuple[str, str]], on_text, cue: str | None = None,
+                    effort: str | None = None):
         """system は文脈の前半（区切りは組む側が付ける）。history は古い順の (speaker, body)。
-        cue は保存しない主人側の合図（最初の挨拶）。届いた文字を on_text に渡し、(本文, stop_reason, usage) を返す。
+        cue は保存しない主人側の合図（最初の挨拶・突っつき）。effort を渡すと、設定の effort の代わりに使う。
+        届いた文字を on_text に渡し、(本文, stop_reason, usage) を返す。
 
         過去の返事は本文の文字だけを渡す（思考のブロックは渡さない。design.md §4.2）。
         """
@@ -72,7 +74,7 @@ class Llm:
             max_tokens=self.max_tokens,
             system=system,
             messages=messages,
-            output_config={"effort": self.effort},
+            output_config={"effort": effort or self.effort},
         ) as stream:
             async for text in stream.text_stream:
                 on_text(text)
@@ -163,7 +165,7 @@ class FakeLlm:
     """
     model = "fake"
 
-    async def reply(self, system, history, on_text, cue=None):
+    async def reply(self, system, history, on_text, cue=None, effort=None):
         body = "はじめまして。これから、よろしくお願いします。" if cue else "うん、ちゃんと聞いていますよ。続けてください。"
         on_text(body)
         return body, "end_turn", None
