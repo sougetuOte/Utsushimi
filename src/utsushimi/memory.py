@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS utterances(
     at TEXT NOT NULL,
     speaker TEXT NOT NULL,   -- master / companion
     body TEXT NOT NULL,
-    kind TEXT NOT NULL       -- dialogue / trial（キャラ作りのお試し）。突っつき poke は T7 で足す
+    kind TEXT NOT NULL       -- dialogue / trial（キャラ作りのお試し）/ poke（突っつきへの反応）
 );
 CREATE TABLE IF NOT EXISTS lifecycle(
     id INTEGER PRIMARY KEY,
@@ -101,6 +101,12 @@ class Memory:
         return self.db.execute(
             "SELECT id, speaker, body FROM utterances WHERE kind = 'dialogue' AND at >= ? AND at < ? ORDER BY id",
             (start, end or "9999")).fetchall()
+
+    def talk(self, start: str) -> list[tuple[str, str, str]]:
+        """時刻が start 以降の会話と突っつきの反応（今日の文脈に入れる物）。古い順の (kind, speaker, body)。"""
+        return self.db.execute(
+            "SELECT kind, speaker, body FROM utterances WHERE kind IN ('dialogue', 'poke') AND at >= ? ORDER BY id",
+            (start,)).fetchall()
 
     def recall(self, query: str, before: str, limit: int) -> list[tuple[int, str, str, str]]:
         """FTS5 で、時刻が before より前の dialogue の発言を bm25 の上位 limit 件引く。番号の古い順の (番号, at, speaker, body)。"""
