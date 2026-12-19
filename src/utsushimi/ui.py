@@ -5,11 +5,13 @@ import logging
 
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
-                               QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
+                               QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextEdit,
+                               QVBoxLayout, QWidget)
 
 from . import DATA
+from .memory import FACT_ITEM, FACT_VALUE
 
 log = logging.getLogger("utsushimi")
 
@@ -48,7 +50,8 @@ class ChatWindow(QWidget):
         self.setStyleSheet(
             "#chat{background:#2b2b33;} QLabel{color:#ddd;}"
             "QTextEdit,QLineEdit{background:#1f1f25;color:#eee;border:1px solid #444;}"
-            "QPushButton{background:#3a3a45;color:#eee;border:1px solid #555;padding:2px 8px;}")
+            "QPushButton{background:#3a3a45;color:#eee;border:1px solid #555;padding:2px 8px;}"
+            "#proposal{background:#33333d;border:1px solid #7aa2f7;}")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(EDGE + 4, EDGE, EDGE + 4, EDGE + 4)
@@ -65,6 +68,12 @@ class ChatWindow(QWidget):
         self.transcript = QTextEdit(readOnly=True)
         self.transcript.setFocusPolicy(Qt.NoFocus)
         root.addWidget(self.transcript, 1)
+        # 帯の出入りや窓の大きさで欄の高さが変わっても、末尾を見ていたなら末尾を見せ続ける
+        self.at_end = True
+        scroll = self.transcript.verticalScrollBar()
+        scroll.valueChanged.connect(self.on_scrolled)
+        scroll.rangeChanged.connect(lambda: self.at_end and self.to_end())
+        root.addWidget(self._proposal_band())
 
         row = QHBoxLayout()
         self.input = QLineEdit()
@@ -83,6 +92,9 @@ class ChatWindow(QWidget):
         s.reply_done.connect(self.on_reply_done)
         s.reply_failed.connect(self.on_reply_failed)
         s.notice.connect(self.append_notice)
+        s.proposal.connect(self.on_proposal)
+        s.proposal_decided.connect(self.band.hide)
+        self.facts = FactsWindow(self, core)
 
         self.settle = QTimer(self, singleShot=True, interval=SETTLE)
         self.settle.timeout.connect(self.save_position)
@@ -114,6 +126,7 @@ class ChatWindow(QWidget):
         if topmost:
             self.topmost = True
             self.setWindowFlag(Qt.WindowStaysOnTopHint)
+            self.facts.set_topmost(True)
             log.info("topmost on via=start")
         self.saved = self.on_screen(pos)
         self.move(self.saved)
@@ -150,6 +163,7 @@ class ChatWindow(QWidget):
         """トレイの「最前面」。窓の側の旗だけを替える（部品の setWindowFlag は、出ている窓をいったん隠す）。"""
         self.topmost = on
         self.windowHandle().setFlag(Qt.WindowStaysOnTopHint, on)
+        self.facts.set_topmost(on)
         log.info("topmost %s via=tray", "on" if on else "off")
         self.save_state()
 
@@ -175,6 +189,35 @@ class ChatWindow(QWidget):
         self.input.setFocus()
         log.info("show via=%s", via)
 
+    # ── 関係の変化の提案の帯（BH-22。design.md §4.5） ──
+
+    def _proposal_band(self):
+        """欄と入力行の間に出す帯。押さなくても会話は続けられ、ボタンを押しても入力行から入力先を奪わない。"""
+        self.band = QFrame(objectName="proposal")
+        col = QVBoxLayout(self.band)
+        col.setContentsMargins(8, 6, 8, 6)
+        self.band_title = QLabel()
+        self.band_title.setStyleSheet("color:#7aa2f7;")
+        col.addWidget(self.band_title)
+        self.band_body = QLabel(wordWrap=True, textFormat=Qt.PlainText)
+        col.addWidget(self.band_body)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        for label, approve in (("承認", True), ("見送る", False)):
+            button = QPushButton(label)
+            button.setFocusPolicy(Qt.TabFocus)
+            button.clicked.connect(lambda _=False, approve=approve: self.core.decide(*self.proposed, approve))
+            row.addWidget(button)
+        col.addLayout(row)
+        self.band.hide()
+        return self.band
+
+    def on_proposal(self, epoch, proposal, body):
+        self.proposed = epoch, proposal
+        self.band_title.setText(f"{self.names['companion']}から：自分が変わってきたと感じたこと")
+        self.band_body.setText(body)
+        self.band.show()
+
     # ── 会話 ──
 
     def send(self):
@@ -195,6 +238,9 @@ class ChatWindow(QWidget):
         write()
         if at_end:
             self.to_end()
+
+    def on_scrolled(self, value):
+        self.at_end = value >= self.transcript.verticalScrollBar().maximum() - self.transcript.document().documentMargin()
 
     def to_end(self):
         bar = self.transcript.verticalScrollBar()
@@ -218,6 +264,7 @@ class ChatWindow(QWidget):
     def on_loaded(self, name, rows):
         """キャラの発言を並べる。戻したとき（T10）は、前のキャラの発言を消してから並べる。"""
         self.names["companion"] = name
+        self.band.hide()  # 前のキャラの提案
         self.transcript.clear()
         self.on_reply_done()  # 入れ替えで取り消した返事の待ちを解く
         for speaker, body in rows:
@@ -238,6 +285,143 @@ class ChatWindow(QWidget):
     def on_reply_failed(self, reason):
         self.on_reply_text(f"（うまく返せなかった：{reason}）")
         self.on_reply_done()
+
+
+class FactsWindow(QDialog):
+    """「自分について…」の小窓（BH-20）：相棒が覚えている主人のことを見て、足し、直し、外す。出したまま会話を続けられる。
+
+    最前面は会話の窓に合わせる（会話の窓の後ろに隠れないように）。中身は核から届いた一覧だけを出す。
+    """
+    SOURCES = {"master": "あなたが書いた", "conversation": "会話から"}
+
+    def __init__(self, win, core):
+        super().__init__(win)
+        self.core = core
+        self.epoch = 0
+        self.setWindowTitle("Utsushimi：自分について")
+        self.resize(560, 420)
+        self.setObjectName("facts")
+        self.setStyleSheet(
+            "#facts{background:#2b2b33;}"
+            "QTableWidget{background:#1f1f25;color:#eee;border:1px solid #444;gridline-color:#444;}"
+            "QTableWidget::item:selected{background:#3d4a6b;color:#eee;}"
+            "QHeaderView::section{background:#3a3a45;color:#ddd;border:1px solid #444;padding:2px 6px;}"
+            "QTableCornerButton::section{background:#3a3a45;}")
+        col = QVBoxLayout(self)
+        col.addWidget(QLabel("相棒が覚えている、あなたのことです。行を選ぶと、下の入力行に写ります。\n"
+                             "「外す」と一覧から消え、相棒に渡らなくなります（会話の記録・変更の履歴・写しには残ります）。", wordWrap=True))
+        self.table = QTableWidget(0, 3)
+        self.table.setAccessibleName("覚えていることの一覧")
+        self.table.setHorizontalHeaderLabels(["項目", "値", "出どころ"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.setColumnWidth(0, 150)
+        self.table.setColumnWidth(2, 110)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.itemSelectionChanged.connect(self.on_selected)
+        col.addWidget(self.table, 1)
+        self.empty = QLabel("まだ何も覚えていません。")
+        col.addWidget(self.empty)
+        row = QHBoxLayout()
+        self.item, self.value = QLineEdit(), QLineEdit()
+        for edit, name, stretch in ((self.item, "項目", 1), (self.value, "値", 2)):
+            edit.setAccessibleName(f"自分についての{name}")
+            edit.setPlaceholderText(name)
+            edit.returnPressed.connect(self.put)
+            row.addWidget(edit, stretch)
+        col.addLayout(row)
+        self.error = QLabel(wordWrap=True)
+        self.error.setStyleSheet("color:#f7768e;")
+        self.error.hide()
+        col.addWidget(self.error)
+        row = QHBoxLayout()
+        for label, job in (("足す／直す", self.put), ("外す", self.remove)):
+            button = QPushButton(label, autoDefault=False)
+            button.clicked.connect(job)
+            row.addWidget(button)
+        row.addStretch(1)
+        close = QPushButton("閉じる", autoDefault=False)
+        close.clicked.connect(self.hide)
+        row.addWidget(close)
+        col.addLayout(row)
+        core.signals.facts.connect(self.on_facts)
+        core.signals.facts_close.connect(self.hide)
+
+    def set_topmost(self, on):
+        if self.windowHandle():
+            self.windowHandle().setFlag(Qt.WindowStaysOnTopHint, on)
+        else:  # まだ1度も出していない
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
+
+    def on_facts(self, epoch, facts, show):
+        """一覧を並べ直す。選んでいた項目は選んだままにし、入力行の書きかけには触れない。"""
+        self.epoch = epoch
+        chosen = None if show else self.chosen()
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.setCurrentItem(None)
+        self.table.setRowCount(len(facts))
+        for row, (item, value, source) in enumerate(facts):
+            for column, text in enumerate((item, value, self.SOURCES[source])):
+                self.table.setItem(row, column, QTableWidgetItem(text))
+            if item == chosen:
+                self.table.selectRow(row)
+        self.table.blockSignals(False)
+        self.empty.setVisible(not facts)
+        if show:
+            self.item.clear()
+            self.value.clear()
+            self.error.hide()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.item.setFocus()
+
+    def chosen(self):
+        """一覧で選んでいる項目。選んでいなければ None。"""
+        rows = self.table.selectionModel().selectedRows()
+        return self.table.item(rows[0].row(), 0).text() if rows else None
+
+    def on_selected(self):
+        rows = self.table.selectionModel().selectedRows()
+        if rows:
+            self.item.setText(self.table.item(rows[0].row(), 0).text())
+            self.value.setText(self.table.item(rows[0].row(), 1).text())
+            self.error.hide()
+
+    def put(self):
+        item, value = self.item.text().strip(), self.value.text().strip()
+        if not item or not value:
+            self.show_error("項目と値の両方を入れてください。")
+        elif len(item) > FACT_ITEM or len(value) > FACT_VALUE:
+            self.show_error(f"項目は{FACT_ITEM}字、値は{FACT_VALUE}字までです（今は項目 {len(item)}字、値 {len(value)}字）。")
+        else:
+            self.core.set_fact(self.epoch, item, value)
+            self.done_with_row()
+
+    def remove(self):
+        item = self.chosen()
+        if item is None:
+            self.show_error("外す項目を、一覧から選んでください。")
+        else:
+            self.core.remove_fact(self.epoch, item)
+            self.done_with_row()
+
+    def done_with_row(self):
+        self.table.clearSelection()
+        self.item.clear()
+        self.value.clear()
+        self.error.hide()
+
+    def show_error(self, text):
+        self.error.setText(text)
+        self.error.show()
 
 
 class CreationWindow(QWidget):
@@ -630,6 +814,7 @@ def make_tray(win, core):
     menu.addAction(QAction("表示", menu, triggered=lambda: win.show_window("tray")))
     menu.addAction(QAction("隠す", menu, triggered=lambda: win.hide_window("tray")))
     menu.addAction(QAction("最前面", menu, checkable=True, checked=win.topmost, triggered=win.set_topmost))
+    menu.addAction(QAction("自分について…", menu, triggered=core.open_facts))
     menu.addSeparator()
     # 問いはメニューが閉じてから出す（支援技術から項目を押したときも、押した側の呼び出しの中で小窓を待たない）
     menu.addAction(QAction("キャラを作り直す…", menu,

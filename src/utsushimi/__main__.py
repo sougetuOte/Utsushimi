@@ -107,6 +107,7 @@ def main():
     tray = make_tray(win, core)
 
     def hide_all():
+        win.facts.hide()
         win.hide()
         creation.hide()
         tray.hide()

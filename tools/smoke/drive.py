@@ -218,7 +218,7 @@ def _pwsh(script: str, *args) -> str:
 
 
 def uia(run: Run, action: str, name: str = "", cls: str = "", value: str = "") -> str:
-    """action は exists・invoke・set・text・closewin（uia.ps1）。"""
+    """action は exists・invoke・set・select・text・closewin（uia.ps1）。cls だけを渡すと、名前の付いていない部品を探す。"""
     args = ["-ProcId", run.pid, "-Action", action]
     for key, v in (("-Name", name), ("-Class", cls), ("-Value", value)):
         if v:
