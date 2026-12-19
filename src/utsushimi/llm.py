@@ -84,14 +84,14 @@ class Llm:
         body = "".join(b.text for b in final.content if b.type == "text")
         return body, final.stop_reason, final.usage
 
-    async def json(self, kind: str, system: str, prompt: str, schema: dict) -> dict:
-        """構造化出力（JSON スキーマ）で1回呼ぶ。使用量は kind でログに残す。"""
+    async def json(self, kind: str, system: str | list[dict], prompt: str, schema: dict, effort: str | None = None) -> dict:
+        """構造化出力（JSON スキーマ）で1回呼ぶ。使用量は kind でログに残す。effort を渡すと、設定の effort の代わりに使う。"""
         async with self.client.messages.stream(
             model=self.model,
             max_tokens=self.max_tokens,
             system=system,
             messages=[{"role": "user", "content": prompt}],
-            output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
+            output_config={"effort": effort or self.effort, "format": {"type": "json_schema", "schema": schema}},
         ) as stream:
             final = await stream.get_final_message()
         log_usage(kind, final.usage)
@@ -170,7 +170,9 @@ class FakeLlm:
         on_text(body)
         return body, "end_turn", None
 
-    async def json(self, kind, system, prompt, schema):
+    async def json(self, kind, system, prompt, schema, effort=None):
+        if kind in FAKE_AFTER:
+            return FAKE_AFTER[kind]
         mark = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:8]
         if kind == "associate":
             return {"associations": FAKE_ASSOCIATIONS}
@@ -193,6 +195,12 @@ FAKE_ASSOCIATIONS = ["朝焼け", "古い地図", "湯気の立つお茶", "猫�
                      "星座の名前", "手紙の封蝋", "波の音", "折り紙", "口笛", "古道具屋", "灯台", "夜の散歩", "木の実"]
 FAKE_DIARY = ("今日も主人と話をした。偽物の呼び先が書いた、確かめ用の日記だ。話の中身はここには入っていない。"
               "それでも、一日が終わったことだけは残しておく。明日もまた話せるといい。")
+# 返事の後の裏の判定（T6）：主人については0件、関係の変化はいつも同じ1文、点検はいつもぶれあり
+FAKE_AFTER = {
+    "fact": {"facts": []},
+    "trend": {"proposal": "偽物の呼び先の私は、話の終わりに「またね」と言うようになった。"},
+    "inspect": {"drift": True, "fix": "偽物の呼び先が返した直しの指示。です・ます調に戻す。"},
+}
 FAKE_CANDIDATES = [
     {"C1": "ツムギ", "C2": "わたし", "C3": "あなた",
      "C4": "糸を紡ぐように言葉を選ぶ、落ち着いた話し相手。偽物の呼び先が返した確かめ用の候補で、",

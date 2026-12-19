@@ -1,11 +1,14 @@
 """記憶：SQLite（ADR 0002）。接続は核のスレッドだけが持つ（ADR 0004）。
 
-会話の記録と日記は「足す」口だけを持ち、書き換える口を持たない（design.md §2）。
+会話の記録・日記・主人についての履歴・承認された関係の変化は「足す」口だけを持ち、書き換える口を持たない（design.md §2）。
 時刻は `_now()` と同じ ISO 形式の文字列で渡し、文字列のまま比べる。
 """
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+
+FACT_ITEM = 30    # 主人についての項目の長さの上限（字）
+FACT_VALUE = 200  # 主人についての値の長さの上限（字）
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS utterances(
@@ -39,6 +42,38 @@ CREATE TABLE IF NOT EXISTS persona_seal(
     at TEXT NOT NULL,
     core_sha TEXT NOT NULL,
     style_sha TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS master_facts(
+    id INTEGER PRIMARY KEY,
+    item TEXT NOT NULL UNIQUE,
+    value TEXT NOT NULL,
+    source TEXT NOT NULL,    -- conversation（会話から）/ master（主人が小窓で書いた）
+    utterance INTEGER,       -- 根拠の発言の番号。主人が書いたものは空
+    at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS master_facts_history(
+    id INTEGER PRIMARY KEY,
+    item TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source TEXT NOT NULL,
+    utterance INTEGER,
+    at TEXT NOT NULL,
+    moved_at TEXT NOT NULL,
+    why TEXT NOT NULL        -- replaced（新しい値に替わった）/ removed（主人が外した）
+);
+CREATE TABLE IF NOT EXISTS trend_proposals(
+    id INTEGER PRIMARY KEY,
+    date TEXT NOT NULL,      -- 提案した日（1日の区切りで数えた日付）
+    body TEXT NOT NULL,
+    state TEXT NOT NULL,     -- pending / approved / dismissed
+    at TEXT NOT NULL,
+    decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS trends(
+    id INTEGER PRIMARY KEY,
+    proposal INTEGER NOT NULL UNIQUE,
+    body TEXT NOT NULL,
+    at TEXT NOT NULL         -- 主人が承認した時刻
 );
 """
 
@@ -140,6 +175,113 @@ class Memory:
         rows = self.db.execute("SELECT date, body FROM diaries WHERE date < ? ORDER BY date DESC LIMIT ?",
                                (before, limit)).fetchall()
         return rows[::-1]
+
+    # ── 裏の判定の材料（design.md §4.2 の 6） ──
+
+    def utterance(self, uid: int) -> tuple[str, str]:
+        """番号 uid の発言の (at, body)。"""
+        return self.db.execute("SELECT at, body FROM utterances WHERE id = ?", (uid,)).fetchone()
+
+    def said_before(self, uid: int) -> str | None:
+        """番号 uid の直前の、相棒の発言（種類 dialogue。挨拶を含む）。"""
+        row = self.db.execute(
+            "SELECT body FROM utterances WHERE kind = 'dialogue' AND speaker = 'companion' AND id < ?"
+            " ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+        return row and row[0]
+
+    def master_count(self, uid: int) -> int:
+        """番号 uid の発言が、主人の会話の発言（種類 dialogue）の何番目か。"""
+        return self.db.execute("SELECT COUNT(*) FROM utterances WHERE kind = 'dialogue' AND speaker = 'master' AND id <= ?",
+                               (uid,)).fetchone()[0]
+
+    def exchange(self, uid: int, rid: int, n: int) -> list[tuple[str, str]]:
+        """番号 uid までの主人の発言 n 個と、その間から返事 rid までの会話。古い順の (speaker, body)。"""
+        first = self.db.execute(
+            "SELECT id FROM utterances WHERE kind = 'dialogue' AND speaker = 'master' AND id <= ?"
+            " ORDER BY id DESC LIMIT 1 OFFSET ?", (uid, n - 1)).fetchone()[0]
+        return self.db.execute(
+            "SELECT speaker, body FROM utterances WHERE kind = 'dialogue' AND id BETWEEN ? AND ? ORDER BY id",
+            (first, rid)).fetchall()
+
+    # ── 主人について（BH-18・BH-20） ──
+
+    def facts(self) -> list[tuple[str, str, str]]:
+        """今ある全件。足した順の (item, value, source)。"""
+        return self.db.execute("SELECT item, value, source FROM master_facts ORDER BY id").fetchall()
+
+    def set_fact(self, item: str, value: str, source: str, uid: int | None = None) -> tuple[int, int | None, str | None]:
+        """項目を足すか、古い値を履歴に移してから上書きする。(項目の番号, 移した履歴の番号, 書かなかったわけ) を返す。
+
+        書かないのは、同じ値のとき（same）と、会話の発言 uid より後に主人が小窓で書いた値があるとき（newer）。
+        """
+        row = self.db.execute("SELECT id, value, source, at FROM master_facts WHERE item = ?", (item,)).fetchone()
+        if row and row[1] == value:
+            return row[0], None, "same"
+        if row and source == "conversation" and row[2] == "master" and row[3] > self.utterance(uid)[0]:
+            return row[0], None, "newer"
+        with self.db:
+            if row:
+                moved = self._move_fact(row[0], "replaced")
+                self.db.execute("UPDATE master_facts SET value = ?, source = ?, utterance = ?, at = ? WHERE id = ?",
+                                (value, source, uid, _now(), row[0]))
+                return row[0], moved, None
+            cur = self.db.execute("INSERT INTO master_facts(item, value, source, utterance, at) VALUES(?, ?, ?, ?, ?)",
+                                  (item, value, source, uid, _now()))
+            return cur.lastrowid, None, None
+
+    def remove_fact(self, item: str) -> int | None:
+        """項目を外す。値は履歴に残る。履歴の番号を返す（その項目が無ければ None）。"""
+        row = self.db.execute("SELECT id FROM master_facts WHERE item = ?", (item,)).fetchone()
+        if row is None:
+            return None
+        with self.db:
+            moved = self._move_fact(row[0], "removed")
+            self.db.execute("DELETE FROM master_facts WHERE id = ?", row)
+        return moved
+
+    def _move_fact(self, fact: int, why: str) -> int:
+        return self.db.execute(
+            "INSERT INTO master_facts_history(item, value, source, utterance, at, moved_at, why)"
+            " SELECT item, value, source, utterance, at, ?, ? FROM master_facts WHERE id = ?", (_now(), why, fact)).lastrowid
+
+    # ── 関係の変化（BH-22）。trends に足す口は approve だけ ──
+
+    def pending_proposal(self) -> tuple[int, str] | None:
+        """主人がまだ決めていない提案の (番号, 本文)。"""
+        return self.db.execute("SELECT id, body FROM trend_proposals WHERE state = 'pending'").fetchone()
+
+    def proposed_on(self, date: str) -> bool:
+        return self.db.execute("SELECT 1 FROM trend_proposals WHERE date = ?", (date,)).fetchone() is not None
+
+    def add_proposal(self, date: str, body: str) -> int:
+        with self.db:
+            return self.db.execute("INSERT INTO trend_proposals(date, body, state, at) VALUES(?, ?, 'pending', ?)",
+                                   (date, body, _now())).lastrowid
+
+    def dismissed(self) -> list[str]:
+        """見送った提案の本文。"""
+        return [r[0] for r in self.db.execute("SELECT body FROM trend_proposals WHERE state = 'dismissed' ORDER BY id")]
+
+    def approve(self, proposal: int) -> int | None:
+        """主人が承認した：提案の本文をそのまま trends に足す。保留でなければ何もせず None。"""
+        with self.db:
+            if not self._decide(proposal, "approved"):
+                return None
+            return self.db.execute("INSERT INTO trends(proposal, body, at) SELECT id, body, decided_at FROM trend_proposals"
+                                   " WHERE id = ?", (proposal,)).lastrowid
+
+    def dismiss(self, proposal: int) -> bool:
+        """主人が見送った。保留でなければ何もせず False。"""
+        with self.db:
+            return self._decide(proposal, "dismissed")
+
+    def _decide(self, proposal: int, state: str) -> bool:
+        return self.db.execute("UPDATE trend_proposals SET state = ?, decided_at = ? WHERE id = ? AND state = 'pending'",
+                               (state, _now(), proposal)).rowcount == 1
+
+    def trends(self) -> list[str]:
+        """承認された関係の変化の本文。承認した順。"""
+        return [r[0] for r in self.db.execute("SELECT body FROM trends ORDER BY id")]
 
     def last_id(self) -> int:
         return self.db.execute("SELECT COALESCE(MAX(id), 0) FROM utterances").fetchone()[0]
