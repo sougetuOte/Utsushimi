@@ -36,6 +36,12 @@ function MenuItems {
   $root.FindAll($T::Descendants, $both)
 }
 
+function Press($r, $down, $up) {
+  [Mouse]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
+  Start-Sleep -Milliseconds 150
+  [Mouse]::mouse_event($down, 0, 0, 0, 0); Start-Sleep -Milliseconds 50; [Mouse]::mouse_event($up, 0, 0, 0, 0)
+}
+
 function Toggle($item) {
   $p = $null
   if ($item.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p }
@@ -44,8 +50,8 @@ function Toggle($item) {
 if ($Action -eq "invoke") {
   $item = @(MenuItems) | Where-Object { $_.Current.Name -eq $Label } | Select-Object -First 1
   if (-not $item) { "notfound $Label"; exit 2 }
-  # チェックの付く項目も Invoke で押す（Qt のメニューは、Toggle では何も起きない）
-  $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+  # マウスで押す（UI オートメーションの Invoke では、押した後もメニューが開いたまま残ることがある）
+  Press $item.Current.BoundingRectangle 2 4
   "invoked $Label"
   exit 0
 }
@@ -57,11 +63,8 @@ if ($icons.Count -eq 0) {  # あふれ領域を開いて探す
   $icons = @(Icons)
 }
 if ($icons.Count -ne 1) { "refused: $($icons.Count) Utsushimi icons"; exit 2 }
-$r = $icons[0].Current.BoundingRectangle
-[Mouse]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
-Start-Sleep -Milliseconds 100
 $down, $up = if ($Action -eq "click") { 2, 4 } else { 8, 16 }
-[Mouse]::mouse_event($down, 0, 0, 0, 0); Start-Sleep -Milliseconds 50; [Mouse]::mouse_event($up, 0, 0, 0, 0)
+Press $icons[0].Current.BoundingRectangle $down $up
 if ($Action -eq "click") { "clicked"; exit 0 }
 for ($i = 0; $i -lt 20; $i++) {
   Start-Sleep -Milliseconds 200
