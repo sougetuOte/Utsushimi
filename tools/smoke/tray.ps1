@@ -44,8 +44,8 @@ function Toggle($item) {
 if ($Action -eq "invoke") {
   $item = @(MenuItems) | Where-Object { $_.Current.Name -eq $Label } | Select-Object -First 1
   if (-not $item) { "notfound $Label"; exit 2 }
-  $toggle = Toggle $item
-  if ($toggle) { $toggle.Toggle() } else { $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+  # チェックの付く項目も Invoke で押す（Qt のメニューは、Toggle では何も起きない）
+  $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
   "invoked $Label"
   exit 0
 }

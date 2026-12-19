@@ -285,7 +285,7 @@ def owner(hwnd) -> int:
 
 
 def windows(run: Run) -> list[tuple[int, str]]:
-    """本アプリの見えている窓の (ハンドル, 題)。手前から順。"""
+    """本アプリの見えている窓の (ハンドル, 題)。手前から順。メニューの題は空。"""
     out = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -293,8 +293,7 @@ def windows(run: Run) -> list[tuple[int, str]]:
         if owner(h) == run.pid and user32.IsWindowVisible(h):
             title = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(wintypes.HWND(h), title, 256)
-            if title.value:
-                out.append((h, title.value))
+            out.append((h, title.value))
         return True
 
     user32.EnumWindows(each, 0)
